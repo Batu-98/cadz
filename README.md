@@ -23,19 +23,19 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 
 ## Installation
 
-`ash
+```bash
 pip install ezdxf
-`
+```
 
 ## Usage
 
-`ash
+```bash
 # Compress DWG or DXF to .cadz
 python cad_compress.py pack input.dwg output.cadz
 
 # Decompress .cadz back to DXF or DWG
 python cad_compress.py unpack output.cadz restored.dxf
-`
+```
 
 ## License
 
