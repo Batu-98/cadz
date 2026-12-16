@@ -9,12 +9,17 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 - **Compact Binary Format (`.cadz`):** `0.001 mm` (1 micron) quantization, delta encoding, ZigZag LEB128 Varints, LZMA extreme preset, and CRC32 checksum.
 - **DWG & DXF Support:** Works natively with `.dxf` via `ezdxf`, and supports `.dwg` automatically when AutoCAD Core Console (`accoreconsole.exe`) or ODA File Converter is installed.
 
+## Precision & Losslessness
+
+- **Precision-Preserving (1 Micron):** Coordinates are quantized to `0.001 mm` (1 micron), angles to `0.0001°`, and polyline bulges to `1e-6`. For manufacturing, CNC, and 2D CAD workflows, geometry reconstruction is **effectively lossless** within `±0.0005 mm` while eliminating sub-micron IEEE-754 floating-point noise.
+- **Scope:** Strictly bit-exact IEEE-754 float preservation is not performed, and unsupported entity types (e.g., `HATCH`, `DIMENSION`, `SPLINE`, `XDATA`) are not stored.
+
 ## Benchmarks
 
-| File | Original DWG | DWG (ZIP) | `.cadz` | Reduction |
+| Drawing | Original DWG | DWG (ZIP) | `.cadz` | Reduction |
 | :--- | :---: | :---: | :---: | :---: |
-| Rollform 13-station layout (599 entities) | 52,694 B | 41,904 B | **5,853 B** | **~88.9%** (~9x) |
-| Sample layout with blocks & arcs (2,382 entities) | 196,984 B | — | **13,557 B** | **~93.1%** (~14.5x) |
+| 2D CAD Drawing A (599 entities) | 52,694 B | 41,904 B | **5,853 B** | **~88.9%** (~9x) |
+| 2D CAD Drawing B (2,382 entities) | 196,984 B | — | **13,557 B** | **~93.1%** (~14.5x) |
 
 ## Installation
 
