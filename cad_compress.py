@@ -8,6 +8,8 @@ encoding, and compresses with LZMA + CRC32 integrity verification.
 MIT License - Copyright (c) 2026 Batuhan Ozmen
 """
 
+import argparse
+import glob
 import lzma
 import os
 import shutil
@@ -148,8 +150,9 @@ def _iter_entities(entity, depth: int = 0):
         yield entity
 
 
-def pack_cad(input_path: str, output_path: str) -> None:
+def pack_cad(input_path: str, output_path: str, quiet: bool = False) -> tuple[int, int]:
     """Extract geometry from DWG/DXF and write compressed .cadz file."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp_dir:
         if input_path.lower().endswith(".dwg"):
             dxf_path = dwg_to_temp_dxf(input_path, tmp_dir)
@@ -203,7 +206,6 @@ def pack_cad(input_path: str, output_path: str) -> None:
                         continue
                     ox, oy, w, h, norm = _normalize_poly(raw_pts)
 
-                    # Check all 4 mirror variants (none, X, Y, XY) for deduplication
                     variants = [
                         (0, norm),
                         (1, tuple((w - x, y, -b) for x, y, b in norm)),
@@ -264,7 +266,6 @@ def pack_cad(input_path: str, output_path: str) -> None:
                         is_mtext = 1
                     texts.append((l_idx, is_mtext, x, y, h_txt, rot, txt))
 
-        # Build binary payload
         payload = bytearray()
 
         # 1. Layers
@@ -342,16 +343,21 @@ def pack_cad(input_path: str, output_path: str) -> None:
         with open(output_path, "wb") as f:
             f.write(header + compressed)
 
-        print(
-            f"Packed {input_path} -> {output_path}\n"
-            f"  Unique shapes: {len(shapes)} (from {len(poly_instances)} polylines), "
-            f"Lines: {len(lines)}, Circles: {len(circles)}, Arcs: {len(arcs)}, Texts: {len(texts)}\n"
-            f"  Raw payload: {len(payload)} bytes -> CADZ: {len(header) + len(compressed)} bytes"
-        )
+        in_size = os.path.getsize(input_path)
+        out_size = len(header) + len(compressed)
+        if not quiet:
+            print(
+                f"Packed {input_path} -> {output_path}\n"
+                f"  Unique shapes: {len(shapes)} (from {len(poly_instances)} polylines), "
+                f"Lines: {len(lines)}, Circles: {len(circles)}, Arcs: {len(arcs)}, Texts: {len(texts)}\n"
+                f"  Input: {in_size} bytes -> CADZ: {out_size} bytes"
+            )
+        return in_size, out_size
 
 
-def unpack_cad(input_path: str, output_path: str) -> None:
+def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
     """Decompress .cadz file back into DXF or DWG."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with open(input_path, "rb") as f:
         data = f.read()
     if len(data) < 9 or data[:4] != MAGIC:
@@ -384,7 +390,10 @@ def unpack_cad(input_path: str, output_path: str) -> None:
         if ltype != "Continuous" and ltype not in doc.linetypes:
             doc.linetypes.add(ltype, pattern=[1.0, 0.5, -0.25, 0.0, -0.25])
         if name not in doc.layers:
-            doc.layers.add(name, color=color, linetype=ltype)
+            aci = abs(color) if color != 0 else 7
+            layer_obj = doc.layers.add(name, color=aci, linetype=ltype)
+            if color < 0:
+                layer_obj.off()
 
     # 2. Shapes
     n_shapes, pos = decode_varint(payload, pos)
@@ -521,14 +530,112 @@ def unpack_cad(input_path: str, output_path: str) -> None:
     else:
         doc.saveas(output_path)
 
-    print(f"Unpacked {input_path} -> {output_path} ({len(msp)} entities)")
+    if not quiet:
+        print(f"Unpacked {input_path} -> {output_path} ({len(msp)} entities)")
+    return len(msp)
+
+
+def _collect_inputs(source: str, exts: tuple[str, ...], recursive: bool) -> list[tuple[str, str]]:
+    """Collect (input_file, relative_path) pairs from a directory or glob pattern."""
+    results = []
+    if os.path.isdir(source):
+        base = os.path.abspath(source)
+        if recursive:
+            for root, _, files in os.walk(base):
+                for fn in sorted(files):
+                    if fn.lower().endswith(exts):
+                        full = os.path.join(root, fn)
+                        results.append((full, os.path.relpath(full, base)))
+        else:
+            for fn in sorted(os.listdir(base)):
+                full = os.path.join(base, fn)
+                if os.path.isfile(full) and fn.lower().endswith(exts):
+                    results.append((full, fn))
+    elif any(ch in source for ch in ("*", "?", "[")):
+        for full in sorted(glob.glob(source, recursive=recursive)):
+            if os.path.isfile(full) and full.lower().endswith(exts):
+                results.append((full, os.path.basename(full)))
+    return results
+
+
+def _run_batch(mode: str, source: str, output_dir: str, recursive: bool, out_fmt: str) -> int:
+    """Run batch pack or unpack over a directory or glob pattern."""
+    exts = (".dwg", ".dxf") if mode == "pack" else (".cadz",)
+    items = _collect_inputs(source, exts, recursive)
+    if not items:
+        print(f"No matching files found for: {source}")
+        return 1
+
+    ok = 0
+    errors = []
+    total_in = 0
+    total_out = 0
+
+    for full_in, rel in items:
+        stem, _ = os.path.splitext(rel)
+        out_ext = ".cadz" if mode == "pack" else f".{out_fmt}"
+        full_out = os.path.join(output_dir, stem + out_ext)
+        try:
+            if mode == "pack":
+                in_sz, out_sz = pack_cad(full_in, full_out, quiet=True)
+                total_in += in_sz
+                total_out += out_sz
+                pct = (1.0 - out_sz / in_sz) * 100.0 if in_sz else 0.0
+                print(f"[OK] {rel} -> {stem + out_ext} ({in_sz} B -> {out_sz} B, -{pct:.1f}%)")
+            else:
+                cnt = unpack_cad(full_in, full_out, quiet=True)
+                print(f"[OK] {rel} -> {stem + out_ext} ({cnt} entities)")
+            ok += 1
+        except Exception as exc:
+            errors.append((rel, str(exc)))
+            print(f"[ERR] {rel}: {exc}", file=sys.stderr)
+
+    print(f"\nBatch {mode} complete: {ok}/{len(items)} succeeded.")
+    if mode == "pack" and total_in > 0:
+        pct = (1.0 - total_out / total_in) * 100.0
+        print(f"Total size: {total_in:,} B -> {total_out:,} B (-{pct:.1f}%)")
+    if errors:
+        print(f"Failed ({len(errors)}):", file=sys.stderr)
+        for rel, msg in errors:
+            print(f"  - {rel}: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="CADZ - 2D CAD (DWG/DXF) geometry extractor and compressor"
+    )
+    parser.add_argument("mode", choices=["pack", "unpack"], help="Operation mode")
+    parser.add_argument("input", help="Input file, directory, or glob pattern")
+    parser.add_argument("output", help="Output file or directory")
+    parser.add_argument(
+        "-r", "--recursive", action="store_true", help="Scan subdirectories recursively"
+    )
+    parser.add_argument(
+        "--format",
+        choices=["dxf", "dwg"],
+        default="dxf",
+        help="Target format for batch unpack (default: dxf)",
+    )
+    args = parser.parse_args()
+
+    is_batch = os.path.isdir(args.input) or any(ch in args.input for ch in ("*", "?", "["))
+    if is_batch:
+        return _run_batch(args.mode, args.input, args.output, args.recursive, args.format)
+
+    out_path = args.output
+    if os.path.isdir(out_path) or out_path.endswith(("/", "\\")):
+        stem = os.path.splitext(os.path.basename(args.input))[0]
+        ext = ".cadz" if args.mode == "pack" else f".{args.format}"
+        out_path = os.path.join(out_path, stem + ext)
+
+    if args.mode == "pack":
+        pack_cad(args.input, out_path)
+    else:
+        unpack_cad(args.input, out_path)
+    return 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[1] not in ("pack", "unpack"):
-        print("Usage: python cad_compress.py <pack|unpack> <input> <output>")
-        sys.exit(1)
-    if sys.argv[1] == "pack":
-        pack_cad(sys.argv[2], sys.argv[3])
-    else:
-        unpack_cad(sys.argv[2], sys.argv[3])
+    sys.exit(main())

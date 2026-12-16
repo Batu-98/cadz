@@ -6,6 +6,7 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 
 - **Supported Entities:** `LWPOLYLINE`, `POLYLINE` (with bulge arcs), `LINE`, `CIRCLE`, `ARC`, `TEXT`, `MTEXT`, and recursive `INSERT` block expansion.
 - **Mirror-Aware Deduplication:** Automatically detects identical, X-mirrored, Y-mirrored, and XY-mirrored polylines and stores each unique shape only once.
+- **Batch Processing:** Pack or unpack entire folders or glob patterns (with `-r`/`--recursive` support and per-file + total size summary).
 - **Compact Binary Format (`.cadz`):** `0.001 mm` (1 micron) quantization, delta encoding, ZigZag LEB128 Varints, LZMA extreme preset, and CRC32 checksum.
 - **DWG & DXF Support:** Works natively with `.dxf` via `ezdxf`, and supports `.dwg` automatically when AutoCAD Core Console (`accoreconsole.exe`) or ODA File Converter is installed.
 
@@ -16,10 +17,11 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 
 ## Benchmarks
 
-| Drawing | Original DWG | DWG (ZIP) | `.cadz` | Reduction |
-| :--- | :---: | :---: | :---: | :---: |
-| 2D CAD Drawing A (599 entities) | 52,694 B | 41,904 B | **5,853 B** | **~88.9%** (~9x) |
-| 2D CAD Drawing B (2,382 entities) | 196,984 B | — | **13,557 B** | **~93.1%** (~14.5x) |
+| Drawing | Original | Compressed (`.cadz`) | Reduction |
+| :--- | :---: | :---: | :---: |
+| 2D CAD Drawing A (DWG, 599 entities) | 52,694 B | **5,853 B** | **~88.9%** (~9x) |
+| 2D CAD Drawing B (DWG, 2,382 entities) | 196,984 B | **13,557 B** | **~93.1%** (~14.5x) |
+| Batch of 8 DXF files | 2,747,729 B | **4,184 B** | **~99.8%** |
 
 ## Installation
 
@@ -29,12 +31,25 @@ pip install ezdxf
 
 ## Usage
 
+### Single File
 ```bash
 # Compress DWG or DXF to .cadz
 python cad_compress.py pack input.dwg output.cadz
 
 # Decompress .cadz back to DXF or DWG
 python cad_compress.py unpack output.cadz restored.dxf
+```
+
+### Batch Mode (Folder or Glob)
+```bash
+# Compress all DWG/DXF files in a folder (recursively)
+python cad_compress.py pack ./drawings ./out_cadz -r
+
+# Compress matching files via glob
+python cad_compress.py pack "./drawings/*.dxf" ./out_cadz
+
+# Decompress all .cadz files in a folder back to DXF (or --format dwg)
+python cad_compress.py unpack ./out_cadz ./restored_dxf -r --format dxf
 ```
 
 ## License
