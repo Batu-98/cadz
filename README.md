@@ -9,7 +9,8 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 - **Text:** alignment, alignment point, width factor and oblique angle for `TEXT`; attachment point and column width for `MTEXT`.
 - **Dimensions:** stored as real `DIMENSION` entities (definition points, style, per-dimension overrides) together with their original graphics, so the displayed value, text position and arrows are restored exactly as the CAD system drew them.
 - **Mirror-Aware Deduplication:** Automatically detects identical, X-mirrored, Y-mirrored, and XY-mirrored polylines and stores each unique shape only once.
-- **Batch Processing:** Pack or unpack entire folders or glob patterns (with `-r`/`--recursive` support and per-file + total size summary).
+- **Batch Processing:** Pack or unpack entire folders, glob patterns or explicit file lists (with `-r`/`--recursive` support and per-file + total size summary).
+- **Archives:** `--archive` packs any number of drawings into a single `.cadz` file that can be listed, extracted completely or entry by entry.
 - **Compact Binary Format (`.cadz`):** `0.001 mm` (1 micron) quantization, delta encoding, ZigZag LEB128 Varints, LZMA extreme preset, and CRC32 checksum.
 - **DWG & DXF Support:** Works natively with `.dxf` via `ezdxf`, and supports `.dwg` automatically when AutoCAD Core Console (`accoreconsole.exe`) or ODA File Converter is installed.
 
@@ -22,7 +23,7 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 
 ## File Format Versions
 
-`pack` writes format version 3. Version 2 files (geometry and layers only) can still be unpacked.
+`pack` writes format version 3. Version 2 files (geometry and layers only) can still be unpacked. An archive (`--archive`) is a version 4 container holding version 3 drawings; releases before 0.4.0 reject it with an "unsupported version" error.
 
 ## Benchmarks
 
@@ -67,13 +68,48 @@ python cad_compress.py unpack output.cadz restored.dxf
 python cad_compress.py pack input.dwg output.cadz --no-dimensions
 ```
 
-### Batch Mode (Folder or Glob)
+### Archive: Many Drawings in One File
+```bash
+# Any mix of files, folders and glob patterns -> ONE archive
+python cad_compress.py pack a.dwg b.dxf ./more_drawings all.cadz --archive
+
+# Inputs from a text file (one path per line, # for comments)
+python cad_compress.py pack --files-from list.txt all.cadz --archive
+
+# Show the contents
+python cad_compress.py list all.cadz
+
+# Extract everything, or only matching entries, as DXF or DWG
+python cad_compress.py unpack all.cadz ./restored
+python cad_compress.py unpack all.cadz ./restored --only "b.dxf" --only "sub/*" --format dwg
+
+# Extract everything into ONE folder, without sub-folders
+python cad_compress.py unpack all.cadz ./restored --flat
+```
+
+Entries keep their folder structure relative to the common parent of the inputs. `--flat` ignores those folders on extraction; entries with the same file name then get their folder as a prefix (`d1/part.dxf` -> `d1_part.dxf`). If any input cannot be read, no archive is written. All drawings share one compression stream; how much smaller that is than separate files depends on how much the drawings have in common (two unrelated real drawings: about 1%).
+
+The same is available from Python:
+
+```python
+from cad_compress import pack_archive, list_archive, unpack_archive
+
+pack_archive(["a.dwg", "b.dxf"], "all.cadz")
+for name, original_size, stored_size in list_archive("all.cadz"):
+    print(name, original_size)
+unpack_archive("all.cadz", "restored", out_fmt="dxf", only=["b.dxf"])
+```
+
+### Batch Mode (Folder, Glob or Several Inputs)
 ```bash
 # Compress all DWG/DXF files in a folder (recursively)
 python cad_compress.py pack ./drawings ./out_cadz -r
 
 # Compress matching files via glob
 python cad_compress.py pack "./drawings/*.dxf" ./out_cadz
+
+# Several inputs: one .cadz per drawing in the output folder
+python cad_compress.py pack a.dwg b.dxf ./out_cadz
 
 # Decompress all .cadz files in a folder back to DXF (or --format dwg)
 python cad_compress.py unpack ./out_cadz ./restored_dxf -r --format dxf

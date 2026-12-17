@@ -11,6 +11,7 @@ MIT License - Copyright (c) 2026 Batuhan Ozmen
 """
 
 import argparse
+import fnmatch
 import glob
 import lzma
 import os
@@ -28,6 +29,7 @@ from ezdxf.enums import TextEntityAlignment
 
 MAGIC = b"CADZ"
 VERSION = 3              # version 2 files are still readable
+ARCHIVE_VERSION = 4      # container holding several version 3 drawings
 SCALE = 1000.0          # 0.001 mm (1 micron) precision
 BULGE_SCALE = 1_000_000.0
 ANGLE_SCALE = 10_000.0  # 0.0001 degree precision
@@ -520,26 +522,14 @@ def _read_graphics(rd: _Reader, layout, props, style_names, bx: int, by: int) ->
                 layout.add_arc((cx, cy), r, sa, ea, dxfattribs=attribs)
 
 
-def pack_cad(
-    input_path: str,
-    output_path: str,
-    quiet: bool = False,
-    skipped: dict[str, int] | None = None,
-    dimensions: bool = True,
-) -> tuple[int, int]:
-    """Extract geometry from DWG/DXF and write compressed .cadz file.
-
-    Entities that are not stored are counted per type into ``skipped`` when a
-    dict is passed, and listed on stdout unless ``quiet`` is set. With
-    ``dimensions=False`` DIMENSION entities are left out for a smaller file.
-    """
-    if skipped is None:
-        skipped = {}
+def _encode_drawing(
+    input_path: str, skipped: dict[str, int], dimensions: bool = True
+) -> tuple[bytes, str]:
+    """Read a DWG/DXF and return (uncompressed v3 payload, one-line summary)."""
 
     def skip(name: str) -> None:
         skipped[name] = skipped.get(name, 0) + 1
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp_dir:
         if input_path.lower().endswith(".dwg"):
             dxf_path = dwg_to_temp_dxf(input_path, tmp_dir)
@@ -1066,28 +1056,89 @@ def pack_cad(
                 _write_graphics(out, graphics, round(bx / (DIM_SCALE / SCALE)),
                                 round(by / (DIM_SCALE / SCALE)))
 
-        compressed = lzma.compress(bytes(out.buf), preset=9 | lzma.PRESET_EXTREME)
-        crc = zlib.crc32(compressed) & 0xFFFFFFFF
-        header = MAGIC + struct.pack("<BI", VERSION, crc)
-        with open(output_path, "wb") as f:
-            f.write(header + compressed)
+        summary = (
+            f"Unique shapes: {len(shapes)} (from {len(poly_instances)} polylines), "
+            f"Lines: {len(lines)}, Circles: {len(circles)}, Arcs: {len(arcs)}, "
+            f"Texts: {len(texts)}, Dimensions: {len(dims)}"
+        )
+        return bytes(out.buf), summary
 
-        in_size = os.path.getsize(input_path)
-        out_size = len(header) + len(compressed)
-        if not quiet:
+
+def _write_container(output_path: str, version: int, body: bytes) -> int:
+    """LZMA-compress ``body`` and write it with the CADZ header; returns size.
+
+    The file is written next to its destination and renamed into place, so a
+    failure never leaves a truncated file behind.
+    """
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(out_dir, exist_ok=True)
+    compressed = lzma.compress(body, preset=9 | lzma.PRESET_EXTREME)
+    crc = zlib.crc32(compressed) & 0xFFFFFFFF
+    header = MAGIC + struct.pack("<BI", version, crc)
+    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".cadz-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(header + compressed)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    return len(header) + len(compressed)
+
+
+def _read_container(input_path: str) -> tuple[int, bytes]:
+    """Check header and CRC of a .cadz file; return (version, decompressed body)."""
+    with open(input_path, "rb") as f:
+        data = f.read()
+    if len(data) < 9 or data[:4] != MAGIC:
+        raise ValueError("Invalid CADZ file header")
+    version, expected_crc = struct.unpack("<BI", data[4:9])
+    if version not in (2, VERSION, ARCHIVE_VERSION):
+        raise ValueError(f"Unsupported CADZ version: {version}")
+    compressed = data[9:]
+    if (zlib.crc32(compressed) & 0xFFFFFFFF) != expected_crc:
+        raise ValueError("CADZ CRC32 checksum mismatch (corrupted file)")
+    return version, lzma.decompress(compressed)
+
+
+def is_archive(input_path: str) -> bool:
+    """True if the .cadz file is a multi-drawing archive."""
+    with open(input_path, "rb") as f:
+        head = f.read(5)
+    return len(head) == 5 and head[:4] == MAGIC and head[4] == ARCHIVE_VERSION
+
+
+def pack_cad(
+    input_path: str,
+    output_path: str,
+    quiet: bool = False,
+    skipped: dict[str, int] | None = None,
+    dimensions: bool = True,
+) -> tuple[int, int]:
+    """Extract geometry from DWG/DXF and write compressed .cadz file.
+
+    Entities that are not stored are counted per type into ``skipped`` when a
+    dict is passed, and listed on stdout unless ``quiet`` is set. With
+    ``dimensions=False`` DIMENSION entities are left out for a smaller file.
+    """
+    if skipped is None:
+        skipped = {}
+    payload, summary = _encode_drawing(input_path, skipped, dimensions)
+    out_size = _write_container(output_path, VERSION, payload)
+    in_size = os.path.getsize(input_path)
+    if not quiet:
+        print(
+            f"Packed {input_path} -> {output_path}\n"
+            f"  {summary}\n"
+            f"  Input: {in_size} bytes -> CADZ: {out_size} bytes"
+        )
+        if skipped:
             print(
-                f"Packed {input_path} -> {output_path}\n"
-                f"  Unique shapes: {len(shapes)} (from {len(poly_instances)} polylines), "
-                f"Lines: {len(lines)}, Circles: {len(circles)}, Arcs: {len(arcs)}, "
-                f"Texts: {len(texts)}, Dimensions: {len(dims)}\n"
-                f"  Input: {in_size} bytes -> CADZ: {out_size} bytes"
+                f"  WARNING: {sum(skipped.values())} entities NOT stored: "
+                f"{format_skipped(skipped)}"
             )
-            if skipped:
-                print(
-                    f"  WARNING: {sum(skipped.values())} entities NOT stored: "
-                    f"{format_skipped(skipped)}"
-                )
-        return in_size, out_size
+    return in_size, out_size
 
 
 # AutoCAD leaves DIMSTYLE variables that hold its own default out of the DXF
@@ -1354,32 +1405,24 @@ def _decode_v3(payload: bytes, doc, msp) -> int:
     return failed
 
 
-def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
-    """Decompress .cadz file back into DXF or DWG."""
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    with open(input_path, "rb") as f:
-        data = f.read()
-    if len(data) < 9 or data[:4] != MAGIC:
-        raise ValueError("Invalid CADZ file header")
-    version, expected_crc = struct.unpack("<BI", data[4:9])
-    if version not in (2, VERSION):
-        raise ValueError(f"Unsupported CADZ version: {version}")
-    compressed = data[9:]
-    if (zlib.crc32(compressed) & 0xFFFFFFFF) != expected_crc:
-        raise ValueError("CADZ CRC32 checksum mismatch (corrupted file)")
-
-    payload = lzma.decompress(compressed)
-
+def _build_doc(version: int, payload: bytes):
+    """Rebuild a drawing from a payload; returns (document, failed dimensions)."""
     doc = ezdxf.new("R2018")
     msp = doc.modelspace()
-
     _export_dim_prefix_suffix()
     failed_dims = 0
     if version == 2:
         _decode_v2(payload, doc, msp)
-    else:
+    elif version == VERSION:
         failed_dims = _decode_v3(payload, doc, msp)
+    else:
+        raise ValueError(f"Unsupported CADZ drawing version: {version}")
+    return doc, failed_dims
 
+
+def _save_doc(doc, output_path: str) -> None:
+    """Write the document as DXF, or as DWG when the path ends in .dwg."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     if output_path.lower().endswith(".dwg"):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_dxf = os.path.join(tmp_dir, "out.dxf")
@@ -1388,15 +1431,233 @@ def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
     else:
         doc.saveas(output_path)
 
+
+def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
+    """Decompress a single-drawing .cadz file back into DXF or DWG."""
+    version, payload = _read_container(input_path)
+    if version == ARCHIVE_VERSION:
+        raise ValueError(
+            f"{input_path} is an archive of several drawings; "
+            f"use unpack_archive() or give an output directory"
+        )
+    doc, failed_dims = _build_doc(version, payload)
+    _save_doc(doc, output_path)
+
     if failed_dims:
         print(
             f"WARNING: {failed_dims} dimensions in {input_path} could not be "
             f"rendered and were left out",
             file=sys.stderr,
         )
+    count = len(doc.modelspace())
     if not quiet:
-        print(f"Unpacked {input_path} -> {output_path} ({len(msp)} entities)")
-    return len(msp)
+        print(f"Unpacked {input_path} -> {output_path} ({count} entities)")
+    return count
+
+
+def _safe_entry_name(name: str) -> str:
+    """Validate an archive entry name read from a file.
+
+    Names are relative, "/"-separated paths. Anything that could leave the
+    output directory (absolute paths, drive letters, "..") is rejected.
+    """
+    parts = name.split("/")
+    if (
+        not name
+        or "\\" in name
+        or ":" in name
+        or any(p in ("", ".", "..") for p in parts)
+    ):
+        raise ValueError(f"Unsafe entry name in archive: {name!r}")
+    return name
+
+
+def _entry_names(files: list[str]) -> list[str]:
+    """Entry names for absolute file paths: relative to their common folder."""
+    try:
+        base = os.path.commonpath([os.path.dirname(f) for f in files])
+        names = [os.path.relpath(f, base).replace(os.sep, "/") for f in files]
+    except ValueError:  # e.g. files on different drives
+        names = [os.path.basename(f) for f in files]
+    taken: set[str] = set()
+    unique = []
+    for name in names:
+        stem, ext = os.path.splitext(name)
+        candidate, n = name, 2
+        while candidate.lower() in taken:
+            candidate = f"{stem}_{n}{ext}"
+            n += 1
+        taken.add(candidate.lower())
+        unique.append(candidate)
+    return unique
+
+
+def _read_archive(input_path: str) -> list[tuple[str, int, int, bytes]]:
+    """Entries of an archive: (name, original size, payload version, payload)."""
+    version, body = _read_container(input_path)
+    if version != ARCHIVE_VERSION:
+        raise ValueError(f"{input_path} is a single drawing, not an archive")
+    rd = _Reader(body)
+    meta = []
+    for _ in range(rd.i()):
+        name = _safe_entry_name(rd.s())
+        orig_size = rd.i()
+        payload_version = rd.b()
+        length = rd.i()
+        meta.append((name, orig_size, payload_version, length))
+    entries = []
+    pos = rd.pos
+    for name, orig_size, payload_version, length in meta:
+        if length < 0 or pos + length > len(body):
+            raise ValueError("Corrupted CADZ archive (entry exceeds file)")
+        entries.append((name, orig_size, payload_version, body[pos : pos + length]))
+        pos += length
+    return entries
+
+
+def pack_archive(
+    inputs: list[str] | list[tuple[str, str]],
+    output_path: str,
+    quiet: bool = False,
+    dimensions: bool = True,
+    skipped: dict[str, int] | None = None,
+) -> tuple[int, int]:
+    """Pack several DWG/DXF drawings into ONE .cadz archive.
+
+    ``inputs`` is a list of file paths, or of (file path, entry name) pairs.
+    All drawings share a single compression stream, so repeated content
+    (identical parts, layer tables, styles) is stored once. If any drawing
+    fails, the error is raised and no archive is written.
+
+    Returns (total input size, archive size). Skipped entities of all
+    drawings are summed into ``skipped`` when a dict is passed.
+    """
+    if not inputs:
+        raise ValueError("No input drawings given")
+    if isinstance(inputs[0], str):
+        seen: set[str] = set()
+        files = []
+        for path in inputs:
+            full = os.path.abspath(path)
+            if os.path.normcase(full) not in seen:  # same file listed twice
+                seen.add(os.path.normcase(full))
+                files.append(full)
+        pairs = list(zip(files, _entry_names(files)))
+    else:
+        pairs = [(os.path.abspath(p), n.replace("\\", "/")) for p, n in inputs]
+    names = [_safe_entry_name(name) for _, name in pairs]
+    if len({n.lower() for n in names}) != len(names):
+        raise ValueError("Duplicate entry names in archive")
+    if skipped is None:
+        skipped = {}
+
+    head = _Writer()
+    head.i(len(pairs))
+    payloads = []
+    total_in = 0
+    for path, name in pairs:
+        own_skipped: dict[str, int] = {}
+        try:
+            payload, _ = _encode_drawing(path, own_skipped, dimensions)
+        except Exception as exc:
+            raise RuntimeError(f"{name}: {exc}") from exc
+        size = os.path.getsize(path)
+        total_in += size
+        head.s(name)
+        head.i(size)
+        head.b(VERSION)
+        head.i(len(payload))
+        payloads.append(payload)
+        for key, cnt in own_skipped.items():
+            skipped[key] = skipped.get(key, 0) + cnt
+        if not quiet:
+            print(f"[OK] {name} ({size:,} B)")
+            if own_skipped:
+                print(
+                    f"     WARNING: {sum(own_skipped.values())} entities NOT stored: "
+                    f"{format_skipped(own_skipped)}"
+                )
+
+    out_size = _write_container(
+        output_path, ARCHIVE_VERSION, bytes(head.buf) + b"".join(payloads)
+    )
+    if not quiet:
+        pct = (1.0 - out_size / total_in) * 100.0 if total_in else 0.0
+        print(
+            f"Archived {len(pairs)} drawings -> {output_path}\n"
+            f"  Total size: {total_in:,} B -> {out_size:,} B (-{pct:.1f}%)"
+        )
+        if skipped:
+            print(
+                f"  WARNING: {sum(skipped.values())} entities NOT stored: "
+                f"{format_skipped(skipped)}"
+            )
+    return total_in, out_size
+
+
+def list_archive(input_path: str) -> list[tuple[str, int, int]]:
+    """Return (entry name, original file size, stored payload size) per drawing."""
+    return [(n, size, len(p)) for n, size, _, p in _read_archive(input_path)]
+
+
+def unpack_archive(
+    input_path: str,
+    output_dir: str,
+    out_fmt: str = "dxf",
+    only: list[str] | None = None,
+    quiet: bool = False,
+    flat: bool = False,
+) -> int:
+    """Extract the drawings of an archive into ``output_dir`` as DXF or DWG.
+
+    With ``flat=True`` every drawing lands directly in ``output_dir`` without
+    sub-folders; entries that share a file name get their folder as a prefix
+    (``d1/part.dxf`` -> ``d1_part.dxf``).
+
+    ``only`` restricts extraction to entries matching any of the given
+    patterns (case-insensitive wildcards, e.g. ``"sub/*"`` or ``"part1.dwg"``;
+    a pattern without "/" also matches the file name in any folder).
+    Returns the number of drawings written.
+    """
+    entries = _read_archive(input_path)
+    if only:
+        patterns = [p.replace("\\", "/").lower() for p in only]
+        def wanted(name: str) -> bool:
+            name = name.lower()
+            base = name.rsplit("/", 1)[-1]
+            # A pattern without "/" also matches the bare file name.
+            return any(
+                fnmatch.fnmatchcase(name, p) or ("/" not in p and fnmatch.fnmatchcase(base, p))
+                for p in patterns
+            )
+
+        entries = [e for e in entries if wanted(e[0])]
+        if not entries:
+            raise ValueError(f"No entry in {input_path} matches {only}")
+    targets = [e[0] for e in entries]
+    if flat:
+        bases = [name.rsplit("/", 1)[-1] for name in targets]
+        clash = {b.lower() for b in bases if [x.lower() for x in bases].count(b.lower()) > 1}
+        targets = [
+            name.replace("/", "_") if base.lower() in clash else base
+            for name, base in zip(targets, bases)
+        ]
+    planned = _plan_outputs([(t, t) for t in targets], f".{out_fmt}")
+    for (name, _, version, payload), (_, _, out_rel) in zip(entries, planned):
+        doc, failed_dims = _build_doc(version, payload)
+        target = os.path.join(output_dir, *out_rel.replace("\\", "/").split("/"))
+        _save_doc(doc, target)
+        if failed_dims:
+            print(
+                f"WARNING: {failed_dims} dimensions in {name} could not be "
+                f"rendered and were left out",
+                file=sys.stderr,
+            )
+        if not quiet:
+            print(f"[OK] {name} -> {out_rel} ({len(doc.modelspace())} entities)")
+    if not quiet:
+        print(f"Extracted {len(entries)} drawings from {input_path} -> {output_dir}")
+    return len(entries)
 
 
 def _decode_v2(payload: bytes, doc, msp) -> None:
@@ -1573,7 +1834,7 @@ def _collect_inputs(source: str, exts: tuple[str, ...], recursive: bool) -> list
                 full = os.path.join(base, fn)
                 if os.path.isfile(full) and fn.lower().endswith(exts):
                     results.append((full, fn))
-    elif any(ch in source for ch in ("*", "?", "[")):
+    elif _has_magic(source):
         # Keep sub-folders below the fixed part of the pattern, so that
         # "dir/**/*.dxf" does not flatten same-named files onto each other.
         base = source
@@ -1620,17 +1881,74 @@ def _plan_outputs(
     return planned
 
 
+def _has_magic(source: str) -> bool:
+    return any(ch in source for ch in ("*", "?", "["))
+
+
+def _gather_files(sources: list[str], exts: tuple[str, ...], recursive: bool) -> list[str]:
+    """Expand files, folders and glob patterns into a de-duplicated file list."""
+    files: list[str] = []
+    seen: set[str] = set()
+    for source in sources:
+        if os.path.isdir(source) or _has_magic(source):
+            found = [full for full, _ in _collect_inputs(source, exts, recursive)]
+            if not found:
+                raise FileNotFoundError(f"No matching files found for: {source}")
+        elif os.path.isfile(source):
+            found = [os.path.abspath(source)]
+        else:
+            raise FileNotFoundError(f"Input not found: {source}")
+        for full in found:
+            key = os.path.normcase(full)
+            if key not in seen:
+                seen.add(key)
+                files.append(full)
+    return files
+
+
+def _read_list_file(path: str) -> list[str]:
+    """Read one path per line; blank lines and lines starting with # are skipped.
+
+    Handles UTF-8 (with or without BOM) and the UTF-16 that Windows PowerShell
+    writes with ``>``.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    lines = []
+    for line in text.splitlines():
+        line = line.strip().strip('"').strip()
+        if line and not line.startswith("#"):
+            lines.append(line)
+    return lines
+
+
 def _run_batch(
     mode: str,
-    source: str,
+    source: str | list[str],
     output_dir: str,
     recursive: bool,
     out_fmt: str,
     dimensions: bool = True,
 ) -> int:
-    """Run batch pack or unpack over a directory or glob pattern."""
+    """Run batch pack or unpack: one output per input, into ``output_dir``.
+
+    ``source`` is a directory, a glob pattern, or a list of files, directories
+    and patterns.
+    """
     exts = (".dwg", ".dxf") if mode == "pack" else (".cadz",)
-    items = _collect_inputs(source, exts, recursive)
+    if isinstance(source, str):
+        items = _collect_inputs(source, exts, recursive)
+    else:
+        try:
+            files = _gather_files(source, exts, recursive)
+        except FileNotFoundError as exc:
+            print(exc)
+            return 1
+        items = [(f, n.replace("/", os.sep)) for f, n in zip(files, _entry_names(files))]
     if not items:
         print(f"No matching files found for: {source}")
         return 1
@@ -1663,6 +1981,11 @@ def _run_batch(
                         f"     WARNING: {sum(skipped.values())} entities NOT stored: "
                         f"{format_skipped(skipped)}"
                     )
+            elif is_archive(full_in):
+                # An archive becomes a folder named after it.
+                sub_dir = os.path.splitext(full_out)[0]
+                cnt = unpack_archive(full_in, sub_dir, out_fmt, quiet=True)
+                print(f"[OK] {rel} -> {os.path.splitext(out_rel)[0]}{os.sep} ({cnt} drawings)")
             else:
                 cnt = unpack_cad(full_in, full_out, quiet=True)
                 print(f"[OK] {rel} -> {out_rel} ({cnt} entities)")
@@ -1688,46 +2011,129 @@ def _run_batch(
     return 0
 
 
-def main() -> int:
+def _run_list(paths: list[str]) -> int:
+    """Print the contents of .cadz files."""
+    for path in paths:
+        if not is_archive(path):
+            version, payload = _read_container(path)
+            print(f"{path}: single drawing (format v{version}, {len(payload):,} B unpacked)")
+            continue
+        entries = list_archive(path)
+        print(f"{path}: archive with {len(entries)} drawings, {os.path.getsize(path):,} B")
+        for name, orig_size, payload_size in entries:
+            print(f"  {orig_size:>12,} B  {name}")
+        print(f"  {sum(e[1] for e in entries):>12,} B  total original size")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="CADZ - 2D CAD (DWG/DXF) geometry extractor and compressor"
+        description="CADZ - 2D CAD (DWG/DXF) geometry extractor and compressor",
+        epilog=(
+            "examples:  pack in.dwg out.cadz  |  pack a.dwg b.dxf ./folder all.cadz --archive"
+            "  |  unpack all.cadz ./restored  |  list all.cadz"
+        ),
     )
-    parser.add_argument("mode", choices=["pack", "unpack"], help="Operation mode")
-    parser.add_argument("input", help="Input file, directory, or glob pattern")
-    parser.add_argument("output", help="Output file or directory")
+    parser.add_argument("mode", choices=["pack", "unpack", "list"], help="Operation mode")
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        metavar="PATH",
+        help="Inputs (files, directories or glob patterns) followed by the "
+        "output file or directory; for 'list': the .cadz files to show",
+    )
     parser.add_argument(
         "-r", "--recursive", action="store_true", help="Scan subdirectories recursively"
+    )
+    parser.add_argument(
+        "-a",
+        "--archive",
+        action="store_true",
+        help="pack: put ALL inputs into one .cadz archive (the output file)",
+    )
+    parser.add_argument(
+        "--files-from",
+        metavar="LIST",
+        help="Read additional inputs from a text file, one path per line",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        metavar="PATTERN",
+        help="unpack: extract only matching archive entries (repeatable)",
+    )
+    parser.add_argument(
+        "--flat",
+        action="store_true",
+        help="unpack: put all drawings of an archive directly into the output "
+        "folder, without sub-folders",
     )
     parser.add_argument(
         "--format",
         choices=["dxf", "dwg"],
         default="dxf",
-        help="Target format for batch unpack (default: dxf)",
+        help="Target format for batch/archive unpack (default: dxf)",
     )
     parser.add_argument(
         "--no-dimensions",
         action="store_true",
         help="pack: leave DIMENSION entities out (smaller file)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    dimensions = not args.no_dimensions
 
-    is_batch = os.path.isdir(args.input) or any(ch in args.input for ch in ("*", "?", "["))
-    if is_batch:
-        return _run_batch(
-            args.mode, args.input, args.output, args.recursive, args.format,
-            dimensions=not args.no_dimensions,
-        )
+    extra = _read_list_file(args.files_from) if args.files_from else []
+    if args.mode == "list":
+        if not args.paths + extra:
+            parser.error("list needs at least one .cadz file")
+        return _run_list(args.paths + extra)
 
-    out_path = args.output
+    if not args.paths:
+        parser.error("an output path is required")
+    inputs = args.paths[:-1] + extra
+    output = args.paths[-1]
+    if not inputs:
+        parser.error("at least one input is required")
+
+    if args.archive:
+        if args.mode != "pack":
+            parser.error("--archive is only valid with pack")
+        if os.path.isdir(output) or output.endswith(("/", "\\")):
+            parser.error("with --archive the output must be a file, e.g. all.cadz")
+        try:
+            files = _gather_files(inputs, (".dwg", ".dxf"), args.recursive)
+            pack_archive(files, output, dimensions=dimensions)
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            print(f"[ERR] {exc}\nNo archive was written.", file=sys.stderr)
+            return 1
+        return 0
+
+    single = inputs[0]
+    if len(inputs) > 1:
+        return _run_batch(args.mode, inputs, output, args.recursive, args.format, dimensions)
+    if os.path.isdir(single) or _has_magic(single):
+        return _run_batch(args.mode, single, output, args.recursive, args.format, dimensions)
+
+    if args.mode == "unpack" and is_archive(single):
+        try:
+            unpack_archive(single, output, args.format, only=args.only, flat=args.flat)
+        except ValueError as exc:
+            print(f"[ERR] {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.only or args.flat:
+        parser.error("--only and --flat are only valid when unpacking an archive")
+
+    out_path = output
     if os.path.isdir(out_path) or out_path.endswith(("/", "\\")):
-        stem = os.path.splitext(os.path.basename(args.input))[0]
+        stem = os.path.splitext(os.path.basename(single))[0]
         ext = ".cadz" if args.mode == "pack" else f".{args.format}"
         out_path = os.path.join(out_path, stem + ext)
 
     if args.mode == "pack":
-        pack_cad(args.input, out_path, dimensions=not args.no_dimensions)
+        pack_cad(single, out_path, dimensions=dimensions)
     else:
-        unpack_cad(args.input, out_path)
+        unpack_cad(single, out_path)
     return 0
 
 
