@@ -1176,6 +1176,11 @@ def _export_dim_prefix_suffix() -> None:
                 export_map.insert(export_map.index("flags") + 1, name)
 
 
+# Applied once at import, so that every DXF written through this module's
+# ezdxf (including drawings saved by the caller) carries the two values.
+_export_dim_prefix_suffix()
+
+
 def _decode_v3(payload: bytes, doc, msp) -> int:
     """Rebuild a document from a version 3 payload.
 
@@ -1409,7 +1414,6 @@ def _build_doc(version: int, payload: bytes):
     """Rebuild a drawing from a payload; returns (document, failed dimensions)."""
     doc = ezdxf.new("R2018")
     msp = doc.modelspace()
-    _export_dim_prefix_suffix()
     failed_dims = 0
     if version == 2:
         _decode_v2(payload, doc, msp)

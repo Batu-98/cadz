@@ -115,6 +115,24 @@ python cad_compress.py pack a.dwg b.dxf ./out_cadz
 python cad_compress.py unpack ./out_cadz ./restored_dxf -r --format dxf
 ```
 
+## Tests
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+The suite builds every drawing it needs with `ezdxf`, so it runs without AutoCAD or any sample files. It covers geometry precision, mirrored (`-Z` extrusion) entities and blocks, properties and layers, text alignment, dimensions, the skip report, archives (including hostile entry names), the command line, and reading version 2 files. The DWG conversion path needs an installed converter and is not part of the default run.
+
+To check real drawings as well, point `CADZ_SAMPLES` at a folder of `.dwg`/`.dxf` files (skipped otherwise; DWG needs AutoCAD Core Console or the ODA File Converter):
+
+```bash
+CADZ_SAMPLES=./test pytest tests/test_samples.py              # bash
+$env:CADZ_SAMPLES = ".\test"; pytest tests/test_samples.py     # PowerShell
+```
+
+`tests/` holds the test suite; `test/` is just a conventional place for your own sample drawings, which are git-ignored.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
