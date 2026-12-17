@@ -115,6 +115,17 @@ python cad_compress.py pack a.dwg b.dxf ./out_cadz
 python cad_compress.py unpack ./out_cadz ./restored_dxf -r --format dxf
 ```
 
+## Converter limits
+
+DWG files are read and written through an external converter (AutoCAD Core Console). A damaged drawing can make it allocate memory without end and freeze the machine, so the converter is watched and stopped when it exceeds a limit; the drawing is reported as failed and a batch continues with the next file.
+
+| Limit | Default | Option | Environment variable |
+| :--- | :--- | :--- | :--- |
+| Memory | 6144 MB | `--max-memory MB` | `CADZ_MAX_MEMORY_MB` |
+| Time per drawing | 600 s | `--timeout SECONDS` | `CADZ_TIMEOUT` |
+
+`0` disables a limit. A drawing that hits the memory limit usually needs `AUDIT` and `PURGE` in the CAD program before it can be packed. The limits apply to the AutoCAD converter only, not to the ODA File Converter.
+
 ## Tests
 
 ```bash

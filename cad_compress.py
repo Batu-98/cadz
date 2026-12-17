@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 import ezdxf
 from ezdxf.entities import DimStyleOverride
@@ -75,6 +76,109 @@ def find_accoreconsole() -> str | None:
     return max(found, key=lambda p: os.path.basename(os.path.dirname(p))) if found else None
 
 
+# Limits for the external DWG converter.  A damaged or unusual drawing can make
+# it allocate memory without end (tens of GB) and take the whole machine down,
+# so it is watched and stopped.  0 disables a limit.  Overridable with the
+# environment variables CADZ_MAX_MEMORY_MB / CADZ_TIMEOUT or the CLI options.
+CONVERTER_MEMORY_LIMIT_MB = 6144
+CONVERTER_TIMEOUT_S = 600
+_POLL_INTERVAL_S = 0.25
+
+
+class ConverterError(RuntimeError):
+    """The external DWG converter failed or had to be stopped."""
+
+
+def _limit(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ[name]))
+    except (KeyError, ValueError):
+        return default
+
+
+def _process_memory(proc: subprocess.Popen) -> int:
+    """Memory used by a running child process in bytes (0 if unknown)."""
+    if os.name != "nt":
+        try:  # Linux: resident set size
+            with open(f"/proc/{proc.pid}/statm", encoding="ascii") as f:
+                return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, IndexError):
+            return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        get_info = ctypes.WinDLL("psapi").GetProcessMemoryInfo
+        get_info.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+        if not get_info(int(proc._handle), ctypes.byref(counters), counters.cb):
+            return 0
+        return max(counters.WorkingSetSize, counters.PrivateUsage)
+    except Exception:
+        return 0
+
+
+def _run_converter(cmd: list[str], what: str) -> None:
+    """Run an external converter; stop it if it runs away.
+
+    Raises ConverterError when the process exceeds the memory limit or the
+    time limit, or exits with an error.  The process never outlives the call.
+    """
+    memory_limit = _limit("CADZ_MAX_MEMORY_MB", CONVERTER_MEMORY_LIMIT_MB) * 1024 * 1024
+    timeout = _limit("CADZ_TIMEOUT", CONVERTER_TIMEOUT_S)
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    start = time.monotonic()
+    reason = None
+    try:
+        while True:
+            try:
+                proc.wait(timeout=_POLL_INTERVAL_S)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if memory_limit and _process_memory(proc) > memory_limit:
+                reason = f"used more than {memory_limit / 1024 ** 2:.0f} MB of memory"
+                break
+            if timeout and time.monotonic() - start > timeout:
+                reason = f"did not finish within {timeout:.0f} s"
+                break
+    finally:
+        # Also reached on Ctrl+C: never leave the converter running.
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+    if reason:
+        raise ConverterError(
+            f"DWG converter stopped while {what}: it {reason}. "
+            "The drawing may be damaged; open it in the CAD program, run AUDIT/PURGE "
+            "and save it again, or raise the limit (--max-memory / --timeout)."
+        )
+    if proc.returncode:
+        raise ConverterError(f"DWG converter failed while {what} (exit code {proc.returncode}).")
+
+
 def dwg_to_temp_dxf(dwg_path: str, tmp_dir: str) -> str:
     """Convert a DWG file to a temporary DXF using AutoCAD Core Console or ODAFC."""
     console = find_accoreconsole()
@@ -85,12 +189,12 @@ def dwg_to_temp_dxf(dwg_path: str, tmp_dir: str) -> str:
         shutil.copy2(dwg_path, tmp_dwg)
         with open(scr_path, "w", encoding="ascii") as f:
             f.write(f'_SAVEAS\nDXF\n16\n"{dxf_out}"\n_QUIT\n_Y\n')
-        subprocess.run(
+        _run_converter(
             [console, "/i", tmp_dwg, "/s", scr_path, "/l", "en-US"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
+            f"reading {os.path.basename(dwg_path)}",
         )
+        if not os.path.exists(dxf_out):
+            raise ConverterError(f"DWG converter produced no output for {os.path.basename(dwg_path)}.")
         return dxf_out
 
     try:
@@ -114,19 +218,19 @@ def dxf_to_dwg(dxf_path: str, dwg_out: str) -> None:
     console = find_accoreconsole()
     if not console:
         raise RuntimeError("AutoCAD Core Console not found for DWG export.")
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
         tmp_dxf = os.path.join(tmp_dir, "in.dxf")
         tmp_dwg = os.path.join(tmp_dir, "out.dwg")
         scr_path = os.path.join(tmp_dir, "to_dwg.scr")
         shutil.copy2(dxf_path, tmp_dxf)
         with open(scr_path, "w", encoding="ascii") as f:
             f.write(f'_ZOOM\n_E\n_SAVEAS\n2018\n"{tmp_dwg}"\n_QUIT\n_Y\n')
-        subprocess.run(
+        _run_converter(
             [console, "/i", tmp_dxf, "/s", scr_path, "/l", "en-US"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
+            f"writing {os.path.basename(dwg_out)}",
         )
+        if not os.path.exists(tmp_dwg):
+            raise ConverterError(f"DWG converter produced no output for {os.path.basename(dwg_out)}.")
         shutil.copy2(tmp_dwg, dwg_out)
 
 
@@ -530,7 +634,7 @@ def _encode_drawing(
     def skip(name: str) -> None:
         skipped[name] = skipped.get(name, 0) + 1
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
         if input_path.lower().endswith(".dwg"):
             dxf_path = dwg_to_temp_dxf(input_path, tmp_dir)
         else:
@@ -1428,7 +1532,7 @@ def _save_doc(doc, output_path: str) -> None:
     """Write the document as DXF, or as DWG when the path ends in .dwg."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     if output_path.lower().endswith(".dwg"):
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
             tmp_dxf = os.path.join(tmp_dir, "out.dxf")
             doc.saveas(tmp_dxf)
             dxf_to_dwg(tmp_dxf, output_path)
@@ -2031,6 +2135,7 @@ def _run_list(paths: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global CONVERTER_MEMORY_LIMIT_MB, CONVERTER_TIMEOUT_S
     parser = argparse.ArgumentParser(
         description="CADZ - 2D CAD (DWG/DXF) geometry extractor and compressor",
         epilog=(
@@ -2083,8 +2188,29 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="pack: leave DIMENSION entities out (smaller file)",
     )
+    parser.add_argument(
+        "--max-memory",
+        type=float,
+        metavar="MB",
+        help=f"stop the DWG converter above this much memory (default {CONVERTER_MEMORY_LIMIT_MB}, 0 = no limit)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help=f"stop the DWG converter after this long per drawing (default {CONVERTER_TIMEOUT_S}, 0 = no limit)",
+    )
     args = parser.parse_args(argv)
     dimensions = not args.no_dimensions
+    for value, name in ((args.max_memory, "--max-memory"), (args.timeout, "--timeout")):
+        if value is not None and value < 0:
+            parser.error(f"{name} must not be negative")
+    if args.max_memory is not None:
+        CONVERTER_MEMORY_LIMIT_MB = args.max_memory
+        os.environ.pop("CADZ_MAX_MEMORY_MB", None)
+    if args.timeout is not None:
+        CONVERTER_TIMEOUT_S = args.timeout
+        os.environ.pop("CADZ_TIMEOUT", None)
 
     extra = _read_list_file(args.files_from) if args.files_from else []
     if args.mode == "list":
@@ -2121,7 +2247,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "unpack" and is_archive(single):
         try:
             unpack_archive(single, output, args.format, only=args.only, flat=args.flat)
-        except ValueError as exc:
+        except (ValueError, ConverterError) as exc:
             print(f"[ERR] {exc}", file=sys.stderr)
             return 1
         return 0
@@ -2134,10 +2260,14 @@ def main(argv: list[str] | None = None) -> int:
         ext = ".cadz" if args.mode == "pack" else f".{args.format}"
         out_path = os.path.join(out_path, stem + ext)
 
-    if args.mode == "pack":
-        pack_cad(single, out_path, dimensions=dimensions)
-    else:
-        unpack_cad(single, out_path)
+    try:
+        if args.mode == "pack":
+            pack_cad(single, out_path, dimensions=dimensions)
+        else:
+            unpack_cad(single, out_path)
+    except ConverterError as exc:
+        print(f"[ERR] {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
