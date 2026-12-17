@@ -1,4 +1,4 @@
-﻿# CADZ — 2D CAD Geometry Extractor & Compressor
+# CADZ — 2D CAD Geometry Extractor & Compressor
 
 A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF** files, deduplicates identical and mirrored polylines, encodes coordinates with micron-level quantization + delta + ZigZag Varint, and compresses the payload with **LZMA** + **CRC32** integrity verification.
 
@@ -44,6 +44,12 @@ The figures below were measured with format version 2, which stored geometry and
 | 2D CAD Drawing A (DWG, 599 entities) | 52,694 B | **5,853 B** | **~88.9%** (~9x) |
 | 2D CAD Drawing B (DWG, 2,382 entities) | 196,984 B | **13,557 B** | **~93.1%** (~14.5x) |
 | Batch of 8 DXF files | 2,747,729 B | **4,184 B** | **~99.8%** |
+
+Version 4 archive (166 real-world drawings, compared against unpacked ASCII DXF output):
+
+| Workload | Extracted DXF Total | Archive (`.cadz`) | Reduction |
+| :--- | ---: | ---: | ---: |
+| **166 real-world drawings (archive)** | 858.90 MiB (900,626,397 B) | **10.54 MiB (11,049,365 B)** | **~98.8%** (**81.5x**) |
 
 ## Installation
 
