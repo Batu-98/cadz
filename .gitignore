@@ -1,4 +1,4 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 *.cadz
 *.dxf
@@ -9,3 +9,5 @@ build/
 *.egg-info/
 
 test/
+tests/sample01.cadz
+sample01_extracted/
