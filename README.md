@@ -4,7 +4,10 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 
 ## Features
 
-- **Supported Entities:** `LWPOLYLINE`, `POLYLINE` (with bulge arcs), `LINE`, `CIRCLE`, `ARC`, `TEXT`, `MTEXT`, and recursive `INSERT` block expansion.
+- **Supported Entities:** `LWPOLYLINE`, `POLYLINE` (with bulge arcs), `LINE`, `CIRCLE`, `ARC`, `TEXT`, `MTEXT`, `DIMENSION`, and recursive `INSERT` block expansion.
+- **Properties:** layer, colour (ACI and true colour), linetype, lineweight and linetype scale per entity; `ByBlock` and layer `0` are resolved through the block reference. Layers keep colour, linetype, lineweight, on/off, frozen/locked and plot state; used linetype patterns and text styles (font, width factor) are stored.
+- **Text:** alignment, alignment point, width factor and oblique angle for `TEXT`; attachment point and column width for `MTEXT`.
+- **Dimensions:** stored as real `DIMENSION` entities (definition points, style, per-dimension overrides) together with their original graphics, so the displayed value, text position and arrows are restored exactly as the CAD system drew them.
 - **Mirror-Aware Deduplication:** Automatically detects identical, X-mirrored, Y-mirrored, and XY-mirrored polylines and stores each unique shape only once.
 - **Batch Processing:** Pack or unpack entire folders or glob patterns (with `-r`/`--recursive` support and per-file + total size summary).
 - **Compact Binary Format (`.cadz`):** `0.001 mm` (1 micron) quantization, delta encoding, ZigZag LEB128 Varints, LZMA extreme preset, and CRC32 checksum.
@@ -12,10 +15,28 @@ A lightweight, MIT-licensed Python tool that extracts 2D geometry from **DWG/DXF
 
 ## Precision & Losslessness
 
-- **Precision-Preserving (1 Micron):** Coordinates are quantized to `0.001 mm` (1 micron), angles to `0.0001°`, and polyline bulges to `1e-6`. For manufacturing, CNC, and 2D CAD workflows, geometry reconstruction is **effectively lossless** within `±0.0005 mm` while eliminating sub-micron IEEE-754 floating-point noise.
-- **Scope:** Strictly bit-exact IEEE-754 float preservation is not performed, and unsupported entity types (e.g., `HATCH`, `DIMENSION`, `SPLINE`, `XDATA`) are not stored.
+- **Precision-Preserving (1 Micron):** Coordinates are quantized to `0.001` drawing units (1 micron for millimetre drawings; a drawing in metres is quantized to 1 mm), angles to `0.0001°`, and polyline bulges to `1e-6`. For manufacturing, CNC, and 2D CAD workflows, geometry reconstruction is **effectively lossless** within `±0.0005 mm` while eliminating sub-micron IEEE-754 floating-point noise.
+- **Scope:** Strictly bit-exact IEEE-754 float preservation is not performed, and unsupported entity types (e.g., `HATCH`, `SPLINE`, `ELLIPSE`, `LEADER`, `XDATA`) are not stored. Blocks are flattened, only model space is read, and linetypes with embedded shapes or text are replaced by a plain dash pattern. `pack` prints a `WARNING` listing how many entities of each type were left out, per file and in the batch total.
+- **Mirrored geometry:** Entities with a `-Z` extrusion (created by `MIRROR` or negatively scaled blocks) are converted to world coordinates. Mirrored `TEXT` keeps its exact position but is restored readable (right-aligned) rather than as mirror writing; mirrored `MTEXT` keeps its insertion point only. Entities with a tilted (3D) extrusion, polyface/polygon meshes, block attributes (`ATTRIB`), dimensions nested inside blocks, and per-vertex polyline widths are reported as skipped.
+- **Batch output names:** Sub-folders are preserved for folders and glob patterns alike. If two inputs would produce the same output (e.g. `a.dwg` and `a.dxf`), the source extension is appended (`a_dwg.cadz`, `a_dxf.cadz`) instead of overwriting.
+
+## File Format Versions
+
+`pack` writes format version 3. Version 2 files (geometry and layers only) can still be unpacked.
 
 ## Benchmarks
+
+Version 3, one real drawing (4,517 entities + 60 dimensions, 13 layers):
+
+| Representation | Size | vs. DWG |
+| :--- | ---: | ---: |
+| Original DWG | 337,528 B | 100% |
+| DWG + LZMA (`xz -9e`) | 246,952 B | 73.2% |
+| DXF + LZMA (`xz -9e`) | 121,416 B | 36.0% |
+| CADZ v2 (geometry + layers only) | 18,965 B | 5.6% |
+| **CADZ v3 (with colours, linetypes, text alignment, dimensions)** | **23,905 B** | **7.1%** (~14x) |
+
+The figures below were measured with format version 2, which stored geometry and layers only:
 
 | Drawing | Original | Compressed (`.cadz`) | Reduction |
 | :--- | :---: | :---: | :---: |
@@ -38,6 +59,12 @@ python cad_compress.py pack input.dwg output.cadz
 
 # Decompress .cadz back to DXF or DWG
 python cad_compress.py unpack output.cadz restored.dxf
+```
+
+### Without Dimensions
+```bash
+# Leave DIMENSION entities out for a smaller file (they are listed in the summary)
+python cad_compress.py pack input.dwg output.cadz --no-dimensions
 ```
 
 ### Batch Mode (Folder or Glob)

@@ -1,9 +1,11 @@
 """
-CADZ - Domain-specific lossless/high-precision 2D CAD geometry compressor.
+CADZ - Domain-specific high-precision 2D CAD geometry compressor.
 
-Extracts 2D geometry from DWG/DXF files, deduplicates identical and mirrored
-polylines, applies micron-level integer quantization + delta + ZigZag Varint
-encoding, and compresses with LZMA + CRC32 integrity verification.
+Extracts 2D geometry from DWG/DXF files together with its properties (layer,
+colour, linetype, lineweight), text alignment and dimensions, deduplicates
+identical and mirrored polylines, applies micron-level integer quantization +
+delta + ZigZag Varint encoding, and compresses with LZMA + CRC32 integrity
+verification.
 
 MIT License - Copyright (c) 2026 Batuhan Ozmen
 """
@@ -19,12 +21,36 @@ import sys
 import tempfile
 import zlib
 import ezdxf
+from ezdxf.entities import DimStyleOverride
+from ezdxf.entities import dimstyle as _ezdxf_dimstyle
+from ezdxf.render.arrows import ARROWS
+from ezdxf.enums import TextEntityAlignment
 
 MAGIC = b"CADZ"
-VERSION = 2
+VERSION = 3              # version 2 files are still readable
 SCALE = 1000.0          # 0.001 mm (1 micron) precision
 BULGE_SCALE = 1_000_000.0
 ANGLE_SCALE = 10_000.0  # 0.0001 degree precision
+FLOAT_SCALE = 1_000_000.0  # generic fixed-point factor for style values
+DIM_SCALE = 1_000_000.0    # dimension definition points: fine enough that
+                           # the re-measured value never rounds differently
+
+BYBLOCK, BYLAYER = 0, 256
+LW_BYLAYER, LW_BYBLOCK, LW_DEFAULT = -1, -2, -3
+BASE_LINETYPES = ("Continuous", "ByLayer", "ByBlock")
+FALLBACK_PATTERN = (1.0, 0.5, -0.25, 0.0, -0.25)
+DIM_POINTS = (
+    "defpoint", "text_midpoint", "insert",
+    "defpoint2", "defpoint3", "defpoint4", "defpoint5",
+)
+DIM_FLOATS = (
+    "angle", "oblique_angle", "text_rotation", "leader_length",
+    "horizontal_direction",
+)
+
+SUPPORTED_TYPES = frozenset(
+    ("LWPOLYLINE", "POLYLINE", "LINE", "CIRCLE", "ARC", "TEXT", "MTEXT", "DIMENSION")
+)
 
 AUTOCAD_CONSOLES = [
     r"C:\Program Files\Autodesk\AutoCAD 2027\accoreconsole.exe",
@@ -39,7 +65,12 @@ def find_accoreconsole() -> str | None:
     for path in AUTOCAD_CONSOLES:
         if os.path.exists(path):
             return path
-    return None
+    # Any other installed release (older or newer), newest first.
+    roots = {os.environ.get("ProgramFiles", r"C:\Program Files"), r"C:\Program Files"}
+    found = []
+    for root in roots:
+        found += glob.glob(os.path.join(root, "Autodesk", "AutoCAD *", "accoreconsole.exe"))
+    return max(found, key=lambda p: os.path.basename(os.path.dirname(p))) if found else None
 
 
 def dwg_to_temp_dxf(dwg_path: str, tmp_dir: str) -> str:
@@ -123,6 +154,83 @@ def decode_varint(buf: bytes, pos: int) -> tuple[int, int]:
     return val, pos
 
 
+class _Writer:
+    """Append-only payload section."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def i(self, n: int) -> None:
+        self.buf += encode_varint(int(n))
+
+    def b(self, n: int) -> None:
+        self.buf.append(n & 0xFF)
+
+    def s(self, text: str) -> None:
+        raw = text.encode("utf-8")
+        self.buf += encode_varint(len(raw)) + raw
+
+    def f(self, value: float) -> None:
+        """Float as a fixed-point varint (1e-6 resolution)."""
+        self.buf += encode_varint(round(value * FLOAT_SCALE))
+
+    def d(self, value: float) -> None:
+        self.buf += struct.pack("<d", value)
+
+    def kv(self, attribs: dict) -> None:
+        """Typed {name: int | float | str} map."""
+        items = [(k, v) for k, v in attribs.items() if isinstance(v, (int, float, str))]
+        self.i(len(items))
+        for key, value in items:
+            self.s(key)
+            if isinstance(value, str):
+                self.b(2)
+                self.s(value)
+            elif isinstance(value, float):
+                self.b(1)
+                self.d(value)
+            else:
+                self.b(0)
+                self.i(value)
+
+
+class _Reader:
+    def __init__(self, buf: bytes) -> None:
+        self.buf = buf
+        self.pos = 0
+
+    def i(self) -> int:
+        val, self.pos = decode_varint(self.buf, self.pos)
+        return val
+
+    def b(self) -> int:
+        val = self.buf[self.pos]
+        self.pos += 1
+        return val
+
+    def s(self) -> str:
+        n = self.i()
+        val = self.buf[self.pos : self.pos + n].decode("utf-8")
+        self.pos += n
+        return val
+
+    def f(self) -> float:
+        return self.i() / FLOAT_SCALE
+
+    def d(self) -> float:
+        (val,) = struct.unpack_from("<d", self.buf, self.pos)
+        self.pos += 8
+        return val
+
+    def kv(self) -> dict:
+        out = {}
+        for _ in range(self.i()):
+            key = self.s()
+            kind = self.b()
+            out[key] = self.s() if kind == 2 else self.d() if kind == 1 else self.i()
+        return out
+
+
 def _normalize_poly(raw_pts: list[tuple[float, float, float]]):
     """Normalize polyline vertices to (0, 0) bounding-box origin."""
     qpts = [
@@ -139,19 +247,298 @@ def _normalize_poly(raw_pts: list[tuple[float, float, float]]):
     return min_x, min_y, w, h, norm
 
 
-def _iter_entities(entity, depth: int = 0):
-    """Yield flat entities, recursively expanding INSERT blocks."""
-    if depth > 16:
+def _ocs_flip(entity) -> bool | None:
+    """Classify the entity's OCS from its extrusion vector.
+
+    Returns False for +Z (OCS == WCS), True for -Z (OCS X axis is mirrored, as
+    produced by MIRROR and negatively scaled INSERTs), and None for a tilted
+    extrusion, which a 2D format cannot represent.
+    """
+    if not entity.dxf.hasattr("extrusion"):
+        return False
+    ext = entity.dxf.extrusion
+    mag = (ext.x * ext.x + ext.y * ext.y + ext.z * ext.z) ** 0.5
+    if mag == 0.0:
+        return False
+    if abs(ext.x) > 1e-6 * mag or abs(ext.y) > 1e-6 * mag:
+        return None
+    return ext.z < 0.0
+
+
+def format_skipped(skipped: dict[str, int]) -> str:
+    """Format a {entity type: count} map as 'ELLIPSE x2, SPLINE x1'."""
+    return ", ".join(f"{name} x{cnt}" for name, cnt in sorted(skipped.items()))
+
+
+def _own_props(entity) -> tuple:
+    """(layer, color, true_color, linetype, lineweight, ltscale) as stored."""
+    d = entity.dxf
+    return (
+        d.get("layer", "0"),
+        d.get("color", BYLAYER),
+        d.get("true_color") if d.hasattr("true_color") else None,
+        d.get("linetype", "ByLayer"),
+        d.get("lineweight", LW_BYLAYER),
+        d.get("ltscale", 1.0),
+    )
+
+
+def _resolve_props(entity, parent: tuple | None, layer_defaults) -> tuple:
+    """Entity properties with ByBlock / layer "0" resolved through its INSERT.
+
+    ``layer_defaults(name)`` returns the (color, linetype, lineweight) of a
+    layer; it is needed when a ByBlock value inherits "ByLayer" from an INSERT
+    that sits on a different layer than the entity.
+    """
+    layer, color, true_color, linetype, lineweight, ltscale = _own_props(entity)
+    if parent is None:
+        return layer, color, true_color, linetype, lineweight, ltscale
+
+    p_layer, p_color, p_true_color, p_linetype, p_lineweight, _ = parent
+    if layer == "0":
+        layer = p_layer
+    foreign = layer != p_layer
+    if color == BYBLOCK:
+        color, true_color = p_color, p_true_color
+        if color == BYLAYER and foreign:
+            color = abs(layer_defaults(p_layer)[0]) or 7
+    if linetype.upper() == "BYBLOCK":
+        linetype = p_linetype
+        if linetype.upper() == "BYLAYER" and foreign:
+            linetype = layer_defaults(p_layer)[1]
+    if lineweight == LW_BYBLOCK:
+        lineweight = p_lineweight
+        if lineweight == LW_BYLAYER and foreign:
+            lineweight = layer_defaults(p_layer)[2]
+    return layer, color, true_color, linetype, lineweight, ltscale
+
+
+def _iter_entities(entity, skipped: dict[str, int], layer_defaults, parent=None, depth: int = 0):
+    """Yield (entity, resolved properties, depth), expanding INSERT blocks.
+
+    Everything that cannot be yielded is counted per type into ``skipped``.
+    """
+
+    def count(name: str, n: int = 1) -> None:
+        if n:
+            skipped[name] = skipped.get(name, 0) + n
+
+    props = _resolve_props(entity, parent, layer_defaults)
+    if entity.dxftype() != "INSERT":
+        yield entity, props, depth
         return
-    if entity.dxftype() == "INSERT":
-        for child in entity.virtual_entities():
-            yield from _iter_entities(child, depth + 1)
+    if depth > 16:
+        count("INSERT (nesting too deep)")
+        return
+    # Attached attributes are not part of the block definition.
+    count("ATTRIB", len(entity.attribs))
+    children = entity.virtual_entities(
+        skipped_entity_callback=lambda ent, reason: count(
+            f"{ent.dxftype()} (in block, not transformable)"
+        )
+    )
+    for child in children:
+        yield from _iter_entities(child, skipped, layer_defaults, props, depth + 1)
+
+
+def _linetype_pattern(doc, name: str, skipped: dict[str, int]) -> tuple[str, list[float]]:
+    """Return (description, [total length, dash, gap, ...]) of a linetype."""
+    if name not in doc.linetypes:
+        return "", list(FALLBACK_PATTERN)
+    ltype = doc.linetypes.get(name)
+    tags = ltype.pattern_tags.tags
+    description = ltype.dxf.get("description", "")
+    if any(t.code == 74 and t.value for t in tags):
+        # Embedded shapes/text cannot be carried over.
+        key = "LINETYPE (complex, replaced by dashes)"
+        skipped[key] = skipped.get(key, 0) + 1
+        return description, list(FALLBACK_PATTERN)
+    total = next((float(t.value) for t in tags if t.code == 40), 0.0)
+    return description, [total] + [float(t.value) for t in tags if t.code == 49]
+
+
+def _write_text(out: _Writer, rec: tuple) -> None:
+    """Serialise one TEXT/MTEXT record (see ``text_record`` in pack_cad)."""
+    is_mtext, p_idx, s_idx, x, y, h_txt, rot, a, b, c, d_, e_, g, txt = rec
+    if is_mtext:
+        flags = 1 | (2 if a != 1 else 0) | (4 if b else 0) | (8 if d_ != FLOAT_SCALE else 0)
     else:
-        yield entity
+        flags = (
+            (2 if a else 0)
+            | (4 if d_ != FLOAT_SCALE else 0)
+            | (8 if e_ else 0)
+            | (16 if g else 0)
+        )
+    out.b(flags)
+    out.i(p_idx)
+    out.i(s_idx)
+    out.i(x)
+    out.i(y)
+    out.i(h_txt)
+    out.i(rot)
+    if is_mtext:
+        if flags & 2:
+            out.b(a)  # attachment point
+        if flags & 4:
+            out.i(b)  # reference column width
+        if flags & 8:
+            out.i(d_)  # line spacing factor
+    else:
+        if flags & 2:
+            out.b(a)  # halign | valign << 4
+            out.i(b)  # align point, relative to insert
+            out.i(c)
+        if flags & 4:
+            out.i(d_)  # width factor
+        if flags & 8:
+            out.i(e_)  # oblique angle
+        if flags & 16:
+            out.b(g)  # backward / upside-down
+    out.s(txt)
 
 
-def pack_cad(input_path: str, output_path: str, quiet: bool = False) -> tuple[int, int]:
-    """Extract geometry from DWG/DXF and write compressed .cadz file."""
+def _read_text(rd: _Reader, layout, props: list[dict], style_names: list[str]) -> None:
+    """Read one TEXT/MTEXT record and add the entity to ``layout``."""
+    flags = rd.b()
+    attribs = dict(props[rd.i()])
+    attribs["style"] = style_names[rd.i()]
+    x = rd.i()
+    y = rd.i()
+    h_txt = rd.i()
+    rot = rd.i()
+    attribs["insert"] = (x / SCALE, y / SCALE)
+    attribs["rotation"] = rot / ANGLE_SCALE
+    if flags & 1:
+        attribs["char_height"] = h_txt / SCALE
+        if flags & 2:
+            attribs["attachment_point"] = rd.b()
+        if flags & 4:
+            attribs["width"] = rd.i() / SCALE
+        if flags & 8:
+            attribs["line_spacing_factor"] = rd.i() / FLOAT_SCALE
+        layout.add_mtext(rd.s(), dxfattribs=attribs)
+    else:
+        if flags & 2:
+            align = rd.b()
+            attribs["halign"] = align & 15
+            attribs["valign"] = align >> 4
+            attribs["align_point"] = ((x + rd.i()) / SCALE, (y + rd.i()) / SCALE)
+        if flags & 4:
+            attribs["width"] = rd.i() / FLOAT_SCALE
+        if flags & 8:
+            attribs["oblique"] = rd.i() / ANGLE_SCALE
+        if flags & 16:
+            attribs["text_generation_flag"] = rd.b()
+        layout.add_text(rd.s(), height=h_txt / SCALE, dxfattribs=attribs)
+
+
+# Primitive kinds inside a dimension's graphics block.
+G_LINE, G_SOLID, G_POINT, G_ARC, G_CIRCLE, G_TEXT, G_POLY = range(7)
+
+
+def _write_graphics(out: _Writer, items: list[tuple], bx: int, by: int) -> None:
+    """Serialise dimension graphics; coordinates are relative to (bx, by)."""
+    out.i(len(items))
+    for item in items:
+        kind = item[0]
+        out.b(kind)
+        if kind == G_TEXT:
+            _write_text(out, item[1])
+            continue
+        out.i(item[1])  # property set
+        vals = item[2:]
+        if kind == G_POLY:
+            closed, width, pts = vals
+            out.b(1 if closed else 0)
+            out.i(width)
+            out.i(len(pts))
+            px, py = bx, by
+            for x, y, b in pts:
+                out.i(x - px)
+                out.i(y - py)
+                out.i(b)
+                px, py = x, y
+        elif kind == G_LINE:
+            x1, y1, x2, y2 = vals
+            for v in (x1 - bx, y1 - by, x2 - x1, y2 - y1):
+                out.i(v)
+        elif kind == G_SOLID:
+            px, py = bx, by
+            for k in range(0, 8, 2):
+                out.i(vals[k] - px)
+                out.i(vals[k + 1] - py)
+                px, py = vals[k], vals[k + 1]
+        else:  # POINT, ARC, CIRCLE: centre first, then plain values
+            out.i(vals[0] - bx)
+            out.i(vals[1] - by)
+            for v in vals[2:]:
+                out.i(v)
+
+
+def _read_graphics(rd: _Reader, layout, props, style_names, bx: int, by: int) -> None:
+    for _ in range(rd.i()):
+        kind = rd.b()
+        if kind == G_TEXT:
+            _read_text(rd, layout, props, style_names)
+            continue
+        attribs = props[rd.i()]
+        if kind == G_POLY:
+            closed = bool(rd.b())
+            width = rd.i() / SCALE
+            pts = []
+            px, py = bx, by
+            for _ in range(rd.i()):
+                px += rd.i()
+                py += rd.i()
+                pts.append((px / SCALE, py / SCALE, width, width, rd.i() / BULGE_SCALE))
+            layout.add_lwpolyline(pts, format="xyseb", close=closed, dxfattribs=attribs)
+        elif kind == G_LINE:
+            x1 = bx + rd.i()
+            y1 = by + rd.i()
+            x2 = x1 + rd.i()
+            y2 = y1 + rd.i()
+            layout.add_line((x1 / SCALE, y1 / SCALE), (x2 / SCALE, y2 / SCALE), dxfattribs=attribs)
+        elif kind == G_SOLID:
+            pts = []
+            px, py = bx, by
+            for _ in range(4):
+                px += rd.i()
+                py += rd.i()
+                pts.append((px / SCALE, py / SCALE))
+            layout.add_solid(pts, dxfattribs=attribs)
+        else:
+            cx = (bx + rd.i()) / SCALE
+            cy = (by + rd.i()) / SCALE
+            if kind == G_POINT:
+                layout.add_point((cx, cy), dxfattribs=attribs)
+            elif kind == G_CIRCLE:
+                layout.add_circle((cx, cy), rd.i() / SCALE, dxfattribs=attribs)
+            else:
+                r = rd.i() / SCALE
+                sa = rd.i() / ANGLE_SCALE
+                ea = rd.i() / ANGLE_SCALE
+                layout.add_arc((cx, cy), r, sa, ea, dxfattribs=attribs)
+
+
+def pack_cad(
+    input_path: str,
+    output_path: str,
+    quiet: bool = False,
+    skipped: dict[str, int] | None = None,
+    dimensions: bool = True,
+) -> tuple[int, int]:
+    """Extract geometry from DWG/DXF and write compressed .cadz file.
+
+    Entities that are not stored are counted per type into ``skipped`` when a
+    dict is passed, and listed on stdout unless ``quiet`` is set. With
+    ``dimensions=False`` DIMENSION entities are left out for a smaller file.
+    """
+    if skipped is None:
+        skipped = {}
+
+    def skip(name: str) -> None:
+        skipped[name] = skipped.get(name, 0) + 1
+
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp_dir:
         if input_path.lower().endswith(".dwg"):
@@ -162,18 +549,70 @@ def pack_cad(input_path: str, output_path: str, quiet: bool = False) -> tuple[in
         doc = ezdxf.readfile(dxf_path)
         msp = doc.modelspace()
 
-        layers = []
+        # --- lookup tables, filled while scanning -------------------------
+        lt_names = list(BASE_LINETYPES)
+        lt_map = {n.upper(): i for i, n in enumerate(lt_names)}
+
+        def lt_idx(name: str) -> int:
+            key = name.upper()
+            if key not in lt_map:
+                lt_map[key] = len(lt_names)
+                lt_names.append(name)
+            return lt_map[key]
+
+        style_names = ["Standard"]
+        style_map = {"STANDARD": 0}
+
+        def style_idx(name: str) -> int:
+            key = name.upper()
+            if key not in style_map:
+                style_map[key] = len(style_names)
+                style_names.append(name)
+            return style_map[key]
+
+        layers = []  # (name, color, linetype idx, lineweight, flags, plot)
         layer_map = {}
         for l in doc.layers:
-            idx = len(layers)
-            layer_map[l.dxf.name] = idx
-            layers.append((l.dxf.name, int(l.dxf.color), l.dxf.linetype))
+            layer_map[l.dxf.name.upper()] = len(layers)
+            layers.append(
+                (
+                    l.dxf.name,
+                    int(l.dxf.color),
+                    lt_idx(l.dxf.get("linetype", "Continuous")),
+                    int(l.dxf.get("lineweight", LW_DEFAULT)),
+                    int(l.dxf.get("flags", 0)),
+                    int(l.dxf.get("plot", 1)),
+                )
+            )
 
         def get_layer_idx(name: str) -> int:
-            if name not in layer_map:
-                layer_map[name] = len(layers)
-                layers.append((name, 7, "Continuous"))
-            return layer_map[name]
+            key = name.upper()
+            if key not in layer_map:
+                layer_map[key] = len(layers)
+                layers.append((name, 7, 0, LW_DEFAULT, 0, 1))
+            return layer_map[key]
+
+        def layer_defaults(name: str) -> tuple[int, str, int]:
+            _, color, lti, lw, _, _ = layers[get_layer_idx(name)]
+            return color, lt_names[lti], lw
+
+        props = []
+        props_map = {}
+
+        def props_idx(resolved: tuple) -> int:
+            layer, color, true_color, linetype, lineweight, ltscale = resolved
+            key = (
+                get_layer_idx(layer),
+                int(color),
+                -1 if true_color is None else int(true_color),
+                lt_idx(linetype),
+                int(lineweight),
+                round(ltscale * FLOAT_SCALE),
+            )
+            if key not in props_map:
+                props_map[key] = len(props)
+                props.append(key)
+            return props_map[key]
 
         shapes = []
         shape_map = {}
@@ -182,25 +621,194 @@ def pack_cad(input_path: str, output_path: str, quiet: bool = False) -> tuple[in
         circles = []
         arcs = []
         texts = []
+        dimstyle_names = []
+        dimstyle_map = {}
+        dims = []
+
+        def text_record(e, flip: bool, p_idx: int) -> tuple:
+            d = e.dxf
+            if e.dxftype() == "MTEXT":
+                return (
+                    1,
+                    p_idx,
+                    style_idx(d.get("style", "Standard")),
+                    round(d.insert.x * SCALE),
+                    round(d.insert.y * SCALE),
+                    round(d.char_height * SCALE),
+                    # get_rotation() also honours text_direction, which is
+                    # what rotated block references produce.
+                    round((e.get_rotation() % 360.0) * ANGLE_SCALE),
+                    int(d.get("attachment_point", 1)),
+                    round(d.get("width", 0.0) * SCALE),
+                    0,
+                    round(d.get("line_spacing_factor", 1.0) * FLOAT_SCALE),
+                    0,
+                    0,
+                    e.text,
+                )
+            sx = -1.0 if flip else 1.0
+            ins = (sx * d.insert.x, d.insert.y)
+            halign = int(d.get("halign", 0))
+            valign = int(d.get("valign", 0))
+            if d.hasattr("align_point"):
+                ap = (sx * d.align_point.x, d.align_point.y)
+            else:
+                ap = ins
+            rot = d.get("rotation", 0.0)
+            oblique = d.get("oblique", 0.0)
+            if flip:
+                # Mirrored OCS: the same box in WCS is a text rotated by -rot
+                # with left/right swapped. Glyphs come out readable instead
+                # of mirrored.
+                rot, oblique = -rot, -oblique
+                if halign in (0, 2) and valign == 0:
+                    if halign == 0:
+                        halign, ap = 2, ins
+                    else:
+                        halign, ins = 0, ap
+                elif halign in (0, 2):
+                    halign = 2 - halign
+                elif halign in (3, 5):
+                    ins, ap = ap, ins
+            x = round(ins[0] * SCALE)
+            y = round(ins[1] * SCALE)
+            return (
+                0,
+                p_idx,
+                style_idx(d.get("style", "Standard")),
+                x,
+                y,
+                round(d.height * SCALE),
+                round((rot % 360.0) * ANGLE_SCALE),
+                halign | (valign << 4),
+                round(ap[0] * SCALE) - x,
+                round(ap[1] * SCALE) - y,
+                round(d.get("width", 1.0) * FLOAT_SCALE),
+                round(oblique * ANGLE_SCALE),
+                int(d.get("text_generation_flag", 0)),
+                d.text,
+            )
+
+        def dim_graphics(dim) -> list[tuple] | None:
+            """The dimension's own graphics (its anonymous *D block), verbatim.
+
+            Kept as drawn by the CAD system, so the displayed value, the text
+            position and the arrows come back exactly; None if there is none.
+            """
+            block = dim.get_geometry_block()
+            if block is None:
+                return None
+            items = []
+            for top in block:
+                # Properties stay raw: ByBlock refers to the DIMENSION itself.
+                for g, _, _ in _iter_entities(top, skipped, layer_defaults):
+                    kind = g.dxftype()
+                    gflip = False
+                    if kind in ("ARC", "CIRCLE", "TEXT", "SOLID", "LWPOLYLINE"):
+                        gflip = _ocs_flip(g)
+                    if gflip is None or kind not in (
+                        "LINE", "SOLID", "POINT", "ARC", "CIRCLE", "TEXT", "MTEXT", "LWPOLYLINE"
+                    ):
+                        skip(f"{kind} (in dimension graphics)")
+                        continue
+                    gp = props_idx(_own_props(g))
+                    gx = -1.0 if gflip else 1.0
+                    q = lambda v: round(v * SCALE)
+                    if kind == "LWPOLYLINE":
+                        items.append(
+                            (
+                                G_POLY,
+                                gp,
+                                bool(g.closed),
+                                q(g.dxf.get("const_width", 0.0)),
+                                [
+                                    (q(gx * p[0]), q(p[1]), round(gx * p[2] * BULGE_SCALE))
+                                    for p in g.get_points("xyb")
+                                ],
+                            )
+                        )
+                    elif kind == "LINE":
+                        items.append(
+                            (G_LINE, gp, q(g.dxf.start.x), q(g.dxf.start.y),
+                             q(g.dxf.end.x), q(g.dxf.end.y))
+                        )
+                    elif kind == "SOLID":
+                        v = [g.dxf.vtx0, g.dxf.vtx1, g.dxf.vtx2, g.dxf.get("vtx3", g.dxf.vtx2)]
+                        items.append(
+                            (G_SOLID, gp) + tuple(c for p in v for c in (q(gx * p.x), q(p.y)))
+                        )
+                    elif kind == "POINT":
+                        items.append((G_POINT, gp, q(g.dxf.location.x), q(g.dxf.location.y)))
+                    elif kind == "CIRCLE":
+                        items.append(
+                            (G_CIRCLE, gp, q(gx * g.dxf.center.x), q(g.dxf.center.y),
+                             q(g.dxf.radius))
+                        )
+                    elif kind == "ARC":
+                        a0, a1 = g.dxf.start_angle, g.dxf.end_angle
+                        if gflip:
+                            a0, a1 = (180.0 - a1) % 360.0, (180.0 - a0) % 360.0
+                        items.append(
+                            (G_ARC, gp, q(gx * g.dxf.center.x), q(g.dxf.center.y),
+                             q(g.dxf.radius), round(a0 * ANGLE_SCALE), round(a1 * ANGLE_SCALE))
+                        )
+                    else:
+                        items.append((G_TEXT, text_record(g, bool(gflip), gp)))
+            return items
 
         for top_ent in msp:
-            for e in _iter_entities(top_ent):
+            for e, resolved, depth in _iter_entities(top_ent, skipped, layer_defaults):
                 etype = e.dxftype()
-                l_idx = get_layer_idx(e.dxf.layer)
+
+                # Coordinates of these types live in the OCS; map them to WCS.
+                flip = False
+                if etype == "POLYLINE" and not (e.is_2d_polyline or e.is_3d_polyline):
+                    skip("POLYLINE (mesh)")
+                    continue
+                if etype in ("LWPOLYLINE", "CIRCLE", "ARC", "TEXT", "DIMENSION") or (
+                    etype == "POLYLINE" and e.is_2d_polyline
+                ):
+                    flip = _ocs_flip(e)
+                    if flip is None:
+                        skip(f"{etype} (tilted extrusion)")
+                        continue
+                    if flip and etype == "DIMENSION":
+                        skip("DIMENSION (mirrored extrusion)")
+                        continue
+                if etype == "DIMENSION" and depth:
+                    # Its graphics block is not transformed with the INSERT.
+                    skip("DIMENSION (inside block)")
+                    continue
+                sx = -1.0 if flip else 1.0
+
+                if etype not in SUPPORTED_TYPES:
+                    skip(etype)
+                    continue
+                if etype == "DIMENSION" and not dimensions:
+                    skip("DIMENSION (excluded by --no-dimensions)")
+                    continue
+
+                p_idx = props_idx(resolved)
 
                 if etype in ("LWPOLYLINE", "POLYLINE"):
                     if etype == "LWPOLYLINE":
                         raw_pts = [
-                            (float(p[0]), float(p[1]), float(p[2]))
+                            (sx * float(p[0]), float(p[1]), sx * float(p[2]))
                             for p in e.get_points("xyb")
                         ]
                         closed = bool(e.closed)
+                        width = e.dxf.get("const_width", 0.0)
+                        if not width and any(p[0] or p[1] for p in e.get_points("se")):
+                            skip("LWPOLYLINE per-vertex width (shape kept, width dropped)")
                     else:
                         raw_pts = [
-                            (v.dxf.location.x, v.dxf.location.y, v.dxf.bulge)
+                            (sx * v.dxf.location.x, v.dxf.location.y, sx * v.dxf.bulge)
                             for v in e.vertices
                         ]
                         closed = bool(e.is_closed)
+                        width = e.dxf.get("default_start_width", 0.0)
+                        if width != e.dxf.get("default_end_width", 0.0):
+                            width = 0.0
 
                     if not raw_pts:
                         continue
@@ -228,116 +836,237 @@ def pack_cad(input_path: str, output_path: str, quiet: bool = False) -> tuple[in
                         shapes.append(key)
                         matched_flag = 0
 
-                    poly_instances.append((l_idx, matched_idx, matched_flag, ox, oy))
+                    poly_instances.append(
+                        (p_idx, matched_idx, matched_flag, ox, oy, round(width * SCALE))
+                    )
 
                 elif etype == "LINE":
                     x1 = round(e.dxf.start.x * SCALE)
                     y1 = round(e.dxf.start.y * SCALE)
                     x2 = round(e.dxf.end.x * SCALE)
                     y2 = round(e.dxf.end.y * SCALE)
-                    lines.append((l_idx, x1, y1, x2, y2))
+                    lines.append((p_idx, x1, y1, x2, y2))
 
                 elif etype == "CIRCLE":
-                    cx = round(e.dxf.center.x * SCALE)
+                    cx = round(sx * e.dxf.center.x * SCALE)
                     cy = round(e.dxf.center.y * SCALE)
                     r = round(e.dxf.radius * SCALE)
-                    circles.append((l_idx, cx, cy, r))
+                    circles.append((p_idx, cx, cy, r))
 
                 elif etype == "ARC":
-                    cx = round(e.dxf.center.x * SCALE)
+                    cx = round(sx * e.dxf.center.x * SCALE)
                     cy = round(e.dxf.center.y * SCALE)
                     r = round(e.dxf.radius * SCALE)
-                    sa = round(e.dxf.start_angle * ANGLE_SCALE)
-                    ea = round(e.dxf.end_angle * ANGLE_SCALE)
-                    arcs.append((l_idx, cx, cy, r, sa, ea))
+                    a0 = e.dxf.start_angle
+                    a1 = e.dxf.end_angle
+                    if flip:
+                        # Mirroring about Y reverses the sweep: swap the ends.
+                        a0, a1 = (180.0 - a1) % 360.0, (180.0 - a0) % 360.0
+                    sa = round(a0 * ANGLE_SCALE)
+                    ea = round(a1 * ANGLE_SCALE)
+                    arcs.append((p_idx, cx, cy, r, sa, ea))
 
                 elif etype in ("TEXT", "MTEXT"):
-                    x = round(e.dxf.insert.x * SCALE)
-                    y = round(e.dxf.insert.y * SCALE)
-                    if etype == "TEXT":
-                        h_txt = round(e.dxf.height * SCALE)
-                        rot = round(getattr(e.dxf, "rotation", 0.0) * ANGLE_SCALE)
-                        txt = e.dxf.text
-                        is_mtext = 0
-                    else:
-                        h_txt = round(e.dxf.char_height * SCALE)
-                        rot = round(getattr(e.dxf, "rotation", 0.0) * ANGLE_SCALE)
-                        txt = e.text
-                        is_mtext = 1
-                    texts.append((l_idx, is_mtext, x, y, h_txt, rot, txt))
+                    texts.append(text_record(e, flip, p_idx))
 
-        payload = bytearray()
+                elif etype == "DIMENSION":
+                    d = e.dxf
+                    ds_name = d.get("dimstyle", "Standard")
+                    if ds_name.upper() not in dimstyle_map:
+                        dimstyle_map[ds_name.upper()] = len(dimstyle_names)
+                        dimstyle_names.append(ds_name)
+                    try:
+                        overrides = dict(e.override().dimstyle_attribs)
+                    except Exception:
+                        overrides = {}
+                        skip("DIMENSION style overrides (unreadable)")
+                    points = [
+                        (i, d.get(name))
+                        for i, name in enumerate(DIM_POINTS)
+                        if d.hasattr(name)
+                    ]
+                    values = [
+                        (i, float(d.get(name)))
+                        for i, name in enumerate(DIM_FLOATS)
+                        if d.hasattr(name)
+                    ]
+                    dims.append(
+                        (
+                            p_idx,
+                            dimstyle_map[ds_name.upper()],
+                            int(d.get("dimtype", 0)),
+                            int(d.get("attachment_point", 5)),
+                            d.get("text", ""),
+                            points,
+                            values,
+                            overrides,
+                            float(d.get("actual_measurement", 0.0)),
+                            dim_graphics(e),
+                        )
+                    )
 
-        # 1. Layers
-        payload += encode_varint(len(layers))
-        for name, color, ltype in layers:
-            nb = name.encode("utf-8")
-            lb = ltype.encode("utf-8")
-            payload += encode_varint(len(nb)) + nb
-            payload += encode_varint(color)
-            payload += encode_varint(len(lb)) + lb
+        # --- dimension styles (may reference text styles and linetypes) ----
+        dimstyles = []
+        for name in dimstyle_names:
+            attribs = {}
+            if name in doc.dimstyles:
+                attribs = {
+                    k: v
+                    for k, v in doc.dimstyles.get(name).dxfattribs().items()
+                    if k not in ("handle", "owner", "name") and not k.endswith("_handle")
+                }
+            dimstyles.append((name, attribs))
+        for attribs in [a for _, a in dimstyles] + [dim[7] for dim in dims]:
+            for key in list(attribs):
+                if key.endswith("_handle"):
+                    del attribs[key]
+            if isinstance(attribs.get("dimtxsty"), str):
+                style_idx(attribs["dimtxsty"])
+            for key in ("dimltype", "dimltex1", "dimltex2"):
+                if isinstance(attribs.get(key), str) and attribs[key]:
+                    lt_idx(attribs[key])
 
-        # 2. Shapes (delta-encoded vertices)
-        payload += encode_varint(len(shapes))
+        # --- serialise -----------------------------------------------------
+        out = _Writer()
+
+        # 0. Header variables
+        out.i(int(doc.header.get("$INSUNITS", 0)))
+        out.i(int(doc.header.get("$MEASUREMENT", 1)))
+        out.f(float(doc.header.get("$LTSCALE", 1.0)))
+        out.f(float(doc.header.get("$DIMSCALE", 1.0)))
+
+        # 1. Linetypes (beyond Continuous / ByLayer / ByBlock)
+        out.i(len(lt_names) - len(BASE_LINETYPES))
+        for name in lt_names[len(BASE_LINETYPES) :]:
+            description, pattern = _linetype_pattern(doc, name, skipped)
+            out.s(name)
+            out.s(description)
+            out.i(len(pattern))
+            for value in pattern:
+                out.f(value)
+
+        # 2. Text styles
+        out.i(len(style_names))
+        for name in style_names:
+            sd = doc.styles.get(name).dxf if name in doc.styles else None
+            out.s(name)
+            out.s(sd.get("font", "txt") if sd else "txt")
+            out.s(sd.get("bigfont", "") if sd else "")
+            out.f(sd.get("height", 0.0) if sd else 0.0)
+            out.f(sd.get("width", 1.0) if sd else 1.0)
+            out.f(sd.get("oblique", 0.0) if sd else 0.0)
+            out.i(int(sd.get("generation_flags", 0)) if sd else 0)
+
+        # 3. Layers
+        out.i(len(layers))
+        for name, color, lti, lineweight, flags, plot in layers:
+            out.s(name)
+            out.i(color)
+            out.i(lti)
+            out.i(lineweight)
+            out.i(flags)
+            out.b(plot)
+
+        # 4. Property sets: layer + colour + linetype + lineweight + ltscale
+        out.i(len(props))
+        for layer_i, color, true_color, lti, lineweight, ltscale in props:
+            out.i(layer_i)
+            out.i(color)
+            out.i(true_color)
+            out.i(lti)
+            out.i(lineweight)
+            out.i(ltscale)
+
+        # 5. Shapes (delta-encoded vertices)
+        out.i(len(shapes))
         for closed, norm_pts in shapes:
-            payload.append(1 if closed else 0)
-            payload += encode_varint(len(norm_pts))
+            out.b(1 if closed else 0)
+            out.i(len(norm_pts))
             px, py = 0, 0
             for x, y, b in norm_pts:
-                payload += encode_varint(x - px)
-                payload += encode_varint(y - py)
-                payload += encode_varint(b)
+                out.i(x - px)
+                out.i(y - py)
+                out.i(b)
                 px, py = x, y
 
-        # 3. Polyline instances
-        payload += encode_varint(len(poly_instances))
-        for l_idx, s_idx, mflag, ox, oy in poly_instances:
-            payload += encode_varint(l_idx)
-            payload += encode_varint(s_idx)
-            payload.append(mflag)
-            payload += encode_varint(ox)
-            payload += encode_varint(oy)
+        # 6. Polyline instances (flag bits 0-1: mirror, bit 2: constant width)
+        out.i(len(poly_instances))
+        for p_idx, s_idx, mflag, ox, oy, width in poly_instances:
+            out.i(p_idx)
+            out.i(s_idx)
+            out.b(mflag | (4 if width else 0))
+            out.i(ox)
+            out.i(oy)
+            if width:
+                out.i(width)
 
-        # 4. Lines
-        payload += encode_varint(len(lines))
-        for l_idx, x1, y1, x2, y2 in lines:
-            payload += encode_varint(l_idx)
-            payload += encode_varint(x1)
-            payload += encode_varint(y1)
-            payload += encode_varint(x2 - x1)
-            payload += encode_varint(y2 - y1)
+        # 7. Lines
+        out.i(len(lines))
+        for p_idx, x1, y1, x2, y2 in lines:
+            out.i(p_idx)
+            out.i(x1)
+            out.i(y1)
+            out.i(x2 - x1)
+            out.i(y2 - y1)
 
-        # 5. Circles
-        payload += encode_varint(len(circles))
-        for l_idx, cx, cy, r in circles:
-            payload += encode_varint(l_idx)
-            payload += encode_varint(cx)
-            payload += encode_varint(cy)
-            payload += encode_varint(r)
+        # 8. Circles
+        out.i(len(circles))
+        for p_idx, cx, cy, r in circles:
+            out.i(p_idx)
+            out.i(cx)
+            out.i(cy)
+            out.i(r)
 
-        # 6. Arcs
-        payload += encode_varint(len(arcs))
-        for l_idx, cx, cy, r, sa, ea in arcs:
-            payload += encode_varint(l_idx)
-            payload += encode_varint(cx)
-            payload += encode_varint(cy)
-            payload += encode_varint(r)
-            payload += encode_varint(sa)
-            payload += encode_varint(ea)
+        # 9. Arcs
+        out.i(len(arcs))
+        for p_idx, cx, cy, r, sa, ea in arcs:
+            out.i(p_idx)
+            out.i(cx)
+            out.i(cy)
+            out.i(r)
+            out.i(sa)
+            out.i(ea)
 
-        # 7. Texts
-        payload += encode_varint(len(texts))
-        for l_idx, is_mtext, x, y, h_txt, rot, txt in texts:
-            tb = txt.encode("utf-8")
-            payload.append(is_mtext)
-            payload += encode_varint(l_idx)
-            payload += encode_varint(x)
-            payload += encode_varint(y)
-            payload += encode_varint(h_txt)
-            payload += encode_varint(rot)
-            payload += encode_varint(len(tb)) + tb
+        # 10. Texts
+        out.i(len(texts))
+        for rec in texts:
+            _write_text(out, rec)
 
-        compressed = lzma.compress(bytes(payload), preset=9 | lzma.PRESET_EXTREME)
+        # 11. Dimension styles
+        out.i(len(dimstyles))
+        for name, attribs in dimstyles:
+            out.s(name)
+            out.kv(attribs)
+
+        # 12. Dimensions: definition data plus the original graphics
+        out.i(len(dims))
+        for (p_idx, ds_idx, dimtype, attachment, text, points, values, overrides,
+             measurement, graphics) in dims:
+            out.i(p_idx)
+            out.i(ds_idx)
+            out.i(dimtype)
+            out.b(attachment)
+            out.s(text)
+            out.i(sum(1 << i for i, _ in points))
+            bx = by = 0
+            for _, pt in points:
+                qx = round(pt.x * DIM_SCALE)
+                qy = round(pt.y * DIM_SCALE)
+                out.i(qx - bx)
+                out.i(qy - by)
+                if bx == by == 0:
+                    bx, by = qx, qy
+            out.i(sum(1 << i for i, _ in values))
+            for _, value in values:
+                out.f(value)
+            out.kv(overrides)
+            out.f(measurement)
+            out.b(0 if graphics is None else 1)
+            if graphics is not None:
+                _write_graphics(out, graphics, round(bx / (DIM_SCALE / SCALE)),
+                                round(by / (DIM_SCALE / SCALE)))
+
+        compressed = lzma.compress(bytes(out.buf), preset=9 | lzma.PRESET_EXTREME)
         crc = zlib.crc32(compressed) & 0xFFFFFFFF
         header = MAGIC + struct.pack("<BI", VERSION, crc)
         with open(output_path, "wb") as f:
@@ -349,10 +1078,280 @@ def pack_cad(input_path: str, output_path: str, quiet: bool = False) -> tuple[in
             print(
                 f"Packed {input_path} -> {output_path}\n"
                 f"  Unique shapes: {len(shapes)} (from {len(poly_instances)} polylines), "
-                f"Lines: {len(lines)}, Circles: {len(circles)}, Arcs: {len(arcs)}, Texts: {len(texts)}\n"
+                f"Lines: {len(lines)}, Circles: {len(circles)}, Arcs: {len(arcs)}, "
+                f"Texts: {len(texts)}, Dimensions: {len(dims)}\n"
                 f"  Input: {in_size} bytes -> CADZ: {out_size} bytes"
             )
+            if skipped:
+                print(
+                    f"  WARNING: {sum(skipped.values())} entities NOT stored: "
+                    f"{format_skipped(skipped)}"
+                )
         return in_size, out_size
+
+
+# AutoCAD leaves DIMSTYLE variables that hold its own default out of the DXF
+# file. ezdxf would fill those gaps with different defaults (e.g. a comma as
+# decimal separator), so the gaps are closed with AutoCAD's values instead.
+ACAD_DIMSTYLE_DEFAULTS = {
+    "dimdsep": 46,  # "."
+    "dimaltd": 2,
+    "dimalttd": 2,
+    "dimfxl": 1.0,
+    "dimadec": 0,
+}
+DIM_ARROW_KEYS = ("dimblk", "dimblk1", "dimblk2", "dimldrblk")
+
+
+def _prepare_dim_attribs(doc, attribs: dict) -> dict:
+    """Make sure the arrow blocks named by DIMSTYLE attributes exist."""
+    for key in DIM_ARROW_KEYS:
+        name = attribs.get(key)
+        if not name:
+            continue
+        if ARROWS.is_acad_arrow(name) or ARROWS.is_ezdxf_arrow(name):
+            ARROWS.create_block(doc.blocks, name)
+        elif name not in doc.blocks:
+            del attribs[key]  # user-defined arrow block: not stored
+    return attribs
+
+
+def _export_dim_prefix_suffix() -> None:
+    """ezdxf (<= 1.4) omits DIMPOST/DIMAPOST when writing R2007+ files."""
+    export_map = getattr(_ezdxf_dimstyle, "EXPORT_MAP_R2007", None)
+    if isinstance(export_map, list) and "flags" in export_map:
+        for name in ("dimapost", "dimpost"):
+            if name not in export_map:
+                export_map.insert(export_map.index("flags") + 1, name)
+
+
+def _decode_v3(payload: bytes, doc, msp) -> int:
+    """Rebuild a document from a version 3 payload.
+
+    Returns the number of dimensions whose graphics could not be rendered.
+    """
+    rd = _Reader(payload)
+
+    # 0. Header variables
+    doc.header["$INSUNITS"] = rd.i()
+    doc.header["$MEASUREMENT"] = rd.i()
+    doc.header["$LTSCALE"] = rd.f()
+    doc.header["$DIMSCALE"] = rd.f()
+
+    # 1. Linetypes
+    lt_names = list(BASE_LINETYPES)
+    for _ in range(rd.i()):
+        name = rd.s()
+        description = rd.s()
+        pattern = [rd.f() for _ in range(rd.i())]
+        lt_names.append(name)
+        if name not in doc.linetypes:
+            if len(pattern) < 2:
+                pattern = [0.0]
+            doc.linetypes.add(name, pattern=pattern, description=description)
+
+    # 2. Text styles
+    style_names = []
+    for _ in range(rd.i()):
+        name = rd.s()
+        attribs = {
+            "font": rd.s(),
+            "bigfont": rd.s(),
+            "height": rd.f(),
+            "width": rd.f(),
+            "oblique": rd.f(),
+            "generation_flags": rd.i(),
+        }
+        style_names.append(name)
+        if name in doc.styles:
+            doc.styles.get(name).dxf.update(attribs)
+        else:
+            font = attribs.pop("font")
+            doc.styles.add(name, font=font, dxfattribs=attribs)
+
+    # 3. Layers
+    layer_names = []
+    for _ in range(rd.i()):
+        name = rd.s()
+        color = rd.i()
+        linetype = lt_names[rd.i()]
+        lineweight = rd.i()
+        flags = rd.i()
+        plot = rd.b()
+        layer_names.append(name)
+        layer = doc.layers.get(name) if name in doc.layers else doc.layers.add(name)
+        layer.dxf.color = color if color != 0 else 7  # negative = layer is off
+        layer.dxf.linetype = linetype
+        layer.dxf.lineweight = lineweight
+        layer.dxf.flags = flags
+        layer.dxf.plot = plot
+
+    # 4. Property sets
+    props = []
+    for _ in range(rd.i()):
+        attribs = {"layer": layer_names[rd.i()]}
+        color = rd.i()
+        true_color = rd.i()
+        linetype = lt_names[rd.i()]
+        lineweight = rd.i()
+        ltscale = rd.i()
+        if color != BYLAYER:
+            attribs["color"] = color
+        if true_color >= 0:
+            attribs["true_color"] = true_color
+        if linetype.upper() != "BYLAYER":
+            attribs["linetype"] = linetype
+        if lineweight != LW_BYLAYER:
+            attribs["lineweight"] = lineweight
+        if ltscale != FLOAT_SCALE:
+            attribs["ltscale"] = ltscale / FLOAT_SCALE
+        props.append(attribs)
+
+    # 5. Shapes
+    shapes = []
+    for _ in range(rd.i()):
+        closed = bool(rd.b())
+        pts = []
+        px, py = 0, 0
+        max_x, max_y = 0, 0
+        for _ in range(rd.i()):
+            px += rd.i()
+            py += rd.i()
+            max_x = max(max_x, px)
+            max_y = max(max_y, py)
+            pts.append((px, py, rd.i()))
+        shapes.append((closed, max_x, max_y, pts))
+
+    # 6. Polyline instances
+    for _ in range(rd.i()):
+        attribs = dict(props[rd.i()])
+        closed, w, h, pts = shapes[rd.i()]
+        mflag = rd.b()
+        ox = rd.i()
+        oy = rd.i()
+        if mflag & 4:
+            attribs["const_width"] = rd.i() / SCALE
+        mx = bool(mflag & 1)
+        my = bool(mflag & 2)
+        b_sign = -1.0 if (mx ^ my) else 1.0
+        world_pts = [
+            (
+                (ox + (w - x if mx else x)) / SCALE,
+                (oy + (h - y if my else y)) / SCALE,
+                0.0,
+                0.0,
+                (b / BULGE_SCALE) * b_sign,
+            )
+            for x, y, b in pts
+        ]
+        msp.add_lwpolyline(world_pts, format="xyseb", close=closed, dxfattribs=attribs)
+
+    # 7. Lines
+    for _ in range(rd.i()):
+        attribs = props[rd.i()]
+        x1 = rd.i()
+        y1 = rd.i()
+        dx = rd.i()
+        dy = rd.i()
+        msp.add_line(
+            (x1 / SCALE, y1 / SCALE),
+            ((x1 + dx) / SCALE, (y1 + dy) / SCALE),
+            dxfattribs=attribs,
+        )
+
+    # 8. Circles
+    for _ in range(rd.i()):
+        attribs = props[rd.i()]
+        cx = rd.i()
+        cy = rd.i()
+        r = rd.i()
+        msp.add_circle((cx / SCALE, cy / SCALE), r / SCALE, dxfattribs=attribs)
+
+    # 9. Arcs
+    for _ in range(rd.i()):
+        attribs = props[rd.i()]
+        cx = rd.i()
+        cy = rd.i()
+        r = rd.i()
+        sa = rd.i()
+        ea = rd.i()
+        msp.add_arc(
+            (cx / SCALE, cy / SCALE),
+            r / SCALE,
+            sa / ANGLE_SCALE,
+            ea / ANGLE_SCALE,
+            dxfattribs=attribs,
+        )
+
+    # 10. Texts
+    for _ in range(rd.i()):
+        _read_text(rd, msp, props, style_names)
+
+    # 11. Dimension styles
+    dimstyle_names = []
+    for _ in range(rd.i()):
+        name = rd.s()
+        attribs = _prepare_dim_attribs(doc, rd.kv())
+        for key, value in ACAD_DIMSTYLE_DEFAULTS.items():
+            attribs.setdefault(key, value)
+        dimstyle_names.append(name)
+        if name in doc.dimstyles:
+            doc.dimstyles.get(name).dxf.update(attribs)
+        else:
+            doc.dimstyles.new(name, dxfattribs=attribs)
+
+    # 12. Dimensions
+    failed = 0
+    for _ in range(rd.i()):
+        attribs = dict(props[rd.i()])
+        attribs["dimstyle"] = dimstyle_names[rd.i()]
+        attribs["dimtype"] = rd.i()
+        attribs["attachment_point"] = rd.b()
+        attribs["text"] = rd.s()
+        mask = rd.i()
+        bx = by = 0
+        first = True
+        for i, name in enumerate(DIM_POINTS):
+            if mask & (1 << i):
+                qx = bx + rd.i()
+                qy = by + rd.i()
+                if first:
+                    bx, by, first = qx, qy, False
+                attribs[name] = (qx / DIM_SCALE, qy / DIM_SCALE)
+        mask = rd.i()
+        for i, name in enumerate(DIM_FLOATS):
+            if mask & (1 << i):
+                attribs[name] = rd.f()
+        overrides = _prepare_dim_attribs(doc, rd.kv())
+        attribs["actual_measurement"] = rd.f()
+        has_graphics = rd.b()
+
+        block = None
+        if has_graphics:
+            block = doc.blocks.new_anonymous_block(type_char="D")
+            _read_graphics(
+                rd, block, props, style_names,
+                round(bx / (DIM_SCALE / SCALE)), round(by / (DIM_SCALE / SCALE)),
+            )
+
+        dim = msp.new_entity("DIMENSION", dxfattribs=attribs)
+        try:
+            style = DimStyleOverride(dim, override=overrides)
+            if block is not None:
+                dim.dxf.geometry = block.name
+                style.commit()
+            else:
+                # No stored graphics: let ezdxf draw them (approximation).
+                if attribs["dimtype"] & 128 and "text_midpoint" in attribs:
+                    style.user_location_override(attribs["text_midpoint"])
+                style.render()
+        except (ezdxf.DXFError, KeyError, ValueError, TypeError):
+            # AutoCAD rejects a DIMENSION without its graphics block.
+            msp.delete_entity(dim)
+            if block is not None:
+                doc.blocks.delete_block(block.name, safe=False)
+            failed += 1
+    return failed
 
 
 def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
@@ -363,17 +1362,46 @@ def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
     if len(data) < 9 or data[:4] != MAGIC:
         raise ValueError("Invalid CADZ file header")
     version, expected_crc = struct.unpack("<BI", data[4:9])
-    if version != VERSION:
+    if version not in (2, VERSION):
         raise ValueError(f"Unsupported CADZ version: {version}")
     compressed = data[9:]
     if (zlib.crc32(compressed) & 0xFFFFFFFF) != expected_crc:
         raise ValueError("CADZ CRC32 checksum mismatch (corrupted file)")
 
     payload = lzma.decompress(compressed)
-    pos = 0
 
     doc = ezdxf.new("R2018")
     msp = doc.modelspace()
+
+    _export_dim_prefix_suffix()
+    failed_dims = 0
+    if version == 2:
+        _decode_v2(payload, doc, msp)
+    else:
+        failed_dims = _decode_v3(payload, doc, msp)
+
+    if output_path.lower().endswith(".dwg"):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_dxf = os.path.join(tmp_dir, "out.dxf")
+            doc.saveas(tmp_dxf)
+            dxf_to_dwg(tmp_dxf, output_path)
+    else:
+        doc.saveas(output_path)
+
+    if failed_dims:
+        print(
+            f"WARNING: {failed_dims} dimensions in {input_path} could not be "
+            f"rendered and were left out",
+            file=sys.stderr,
+        )
+    if not quiet:
+        print(f"Unpacked {input_path} -> {output_path} ({len(msp)} entities)")
+    return len(msp)
+
+
+def _decode_v2(payload: bytes, doc, msp) -> None:
+    """Rebuild a document from a legacy version 2 payload (geometry only)."""
+    pos = 0
 
     # 1. Layers
     n_layers, pos = decode_varint(payload, pos)
@@ -491,7 +1519,9 @@ def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
     # 7. Texts
     n_texts, pos = decode_varint(payload, pos)
     for _ in range(n_texts):
-        is_mtext = bool(payload[pos])
+        text_flags = payload[pos]
+        is_mtext = bool(text_flags & 1)
+        right_aligned = bool(text_flags & 2)
         pos += 1
         l_idx, pos = decode_varint(payload, pos)
         x, pos = decode_varint(payload, pos)
@@ -512,7 +1542,7 @@ def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
                 },
             )
         else:
-            msp.add_text(
+            text = msp.add_text(
                 txt,
                 height=h_txt / SCALE,
                 dxfattribs={
@@ -521,18 +1551,10 @@ def unpack_cad(input_path: str, output_path: str, quiet: bool = False) -> int:
                     "rotation": rot / ANGLE_SCALE,
                 },
             )
-
-    if output_path.lower().endswith(".dwg"):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_dxf = os.path.join(tmp_dir, "out.dxf")
-            doc.saveas(tmp_dxf)
-            dxf_to_dwg(tmp_dxf, output_path)
-    else:
-        doc.saveas(output_path)
-
-    if not quiet:
-        print(f"Unpacked {input_path} -> {output_path} ({len(msp)} entities)")
-    return len(msp)
+            if right_aligned:
+                text.set_placement(
+                    (x / SCALE, y / SCALE), align=TextEntityAlignment.RIGHT
+                )
 
 
 def _collect_inputs(source: str, exts: tuple[str, ...], recursive: bool) -> list[tuple[str, str]]:
@@ -552,13 +1574,60 @@ def _collect_inputs(source: str, exts: tuple[str, ...], recursive: bool) -> list
                 if os.path.isfile(full) and fn.lower().endswith(exts):
                     results.append((full, fn))
     elif any(ch in source for ch in ("*", "?", "[")):
+        # Keep sub-folders below the fixed part of the pattern, so that
+        # "dir/**/*.dxf" does not flatten same-named files onto each other.
+        base = source
+        while glob.has_magic(base):
+            parent = os.path.dirname(base)
+            if parent == base:
+                break
+            base = parent
+        base = os.path.abspath(base or ".")
         for full in sorted(glob.glob(source, recursive=recursive)):
             if os.path.isfile(full) and full.lower().endswith(exts):
-                results.append((full, os.path.basename(full)))
+                full = os.path.abspath(full)
+                results.append((full, os.path.relpath(full, base)))
     return results
 
 
-def _run_batch(mode: str, source: str, output_dir: str, recursive: bool, out_fmt: str) -> int:
+def _plan_outputs(
+    items: list[tuple[str, str]], out_ext: str
+) -> list[tuple[str, str, str]]:
+    """Assign a unique output path to every input: (input, rel, output_rel).
+
+    Inputs that would map to the same output (e.g. a.dwg and a.dxf in one
+    folder) get the source extension appended to the stem instead of silently
+    overwriting each other.
+    """
+    stems = [os.path.splitext(rel)[0] for _, rel in items]
+    counts: dict[str, int] = {}
+    for stem in stems:
+        k = os.path.normcase(os.path.normpath(stem))
+        counts[k] = counts.get(k, 0) + 1
+
+    taken: set[str] = set()
+    planned = []
+    for (full_in, rel), stem in zip(items, stems):
+        if counts[os.path.normcase(os.path.normpath(stem))] > 1:
+            stem = f"{stem}_{os.path.splitext(rel)[1].lstrip('.').lower()}"
+        candidate = stem + out_ext
+        n = 2
+        while os.path.normcase(os.path.normpath(candidate)) in taken:
+            candidate = f"{stem}_{n}{out_ext}"
+            n += 1
+        taken.add(os.path.normcase(os.path.normpath(candidate)))
+        planned.append((full_in, rel, candidate))
+    return planned
+
+
+def _run_batch(
+    mode: str,
+    source: str,
+    output_dir: str,
+    recursive: bool,
+    out_fmt: str,
+    dimensions: bool = True,
+) -> int:
     """Run batch pack or unpack over a directory or glob pattern."""
     exts = (".dwg", ".dxf") if mode == "pack" else (".cadz",)
     items = _collect_inputs(source, exts, recursive)
@@ -570,21 +1639,33 @@ def _run_batch(mode: str, source: str, output_dir: str, recursive: bool, out_fmt
     errors = []
     total_in = 0
     total_out = 0
+    total_skipped: dict[str, int] = {}
+    files_with_skips = 0
 
-    for full_in, rel in items:
-        stem, _ = os.path.splitext(rel)
-        out_ext = ".cadz" if mode == "pack" else f".{out_fmt}"
-        full_out = os.path.join(output_dir, stem + out_ext)
+    out_ext = ".cadz" if mode == "pack" else f".{out_fmt}"
+    for full_in, rel, out_rel in _plan_outputs(items, out_ext):
+        full_out = os.path.join(output_dir, out_rel)
         try:
             if mode == "pack":
-                in_sz, out_sz = pack_cad(full_in, full_out, quiet=True)
+                skipped: dict[str, int] = {}
+                in_sz, out_sz = pack_cad(
+                    full_in, full_out, quiet=True, skipped=skipped, dimensions=dimensions
+                )
                 total_in += in_sz
                 total_out += out_sz
                 pct = (1.0 - out_sz / in_sz) * 100.0 if in_sz else 0.0
-                print(f"[OK] {rel} -> {stem + out_ext} ({in_sz} B -> {out_sz} B, -{pct:.1f}%)")
+                print(f"[OK] {rel} -> {out_rel} ({in_sz} B -> {out_sz} B, -{pct:.1f}%)")
+                if skipped:
+                    files_with_skips += 1
+                    for name, cnt in skipped.items():
+                        total_skipped[name] = total_skipped.get(name, 0) + cnt
+                    print(
+                        f"     WARNING: {sum(skipped.values())} entities NOT stored: "
+                        f"{format_skipped(skipped)}"
+                    )
             else:
                 cnt = unpack_cad(full_in, full_out, quiet=True)
-                print(f"[OK] {rel} -> {stem + out_ext} ({cnt} entities)")
+                print(f"[OK] {rel} -> {out_rel} ({cnt} entities)")
             ok += 1
         except Exception as exc:
             errors.append((rel, str(exc)))
@@ -594,6 +1675,11 @@ def _run_batch(mode: str, source: str, output_dir: str, recursive: bool, out_fmt
     if mode == "pack" and total_in > 0:
         pct = (1.0 - total_out / total_in) * 100.0
         print(f"Total size: {total_in:,} B -> {total_out:,} B (-{pct:.1f}%)")
+    if total_skipped:
+        print(
+            f"WARNING: {sum(total_skipped.values())} entities in {files_with_skips} "
+            f"file(s) were NOT stored: {format_skipped(total_skipped)}"
+        )
     if errors:
         print(f"Failed ({len(errors)}):", file=sys.stderr)
         for rel, msg in errors:
@@ -618,11 +1704,19 @@ def main() -> int:
         default="dxf",
         help="Target format for batch unpack (default: dxf)",
     )
+    parser.add_argument(
+        "--no-dimensions",
+        action="store_true",
+        help="pack: leave DIMENSION entities out (smaller file)",
+    )
     args = parser.parse_args()
 
     is_batch = os.path.isdir(args.input) or any(ch in args.input for ch in ("*", "?", "["))
     if is_batch:
-        return _run_batch(args.mode, args.input, args.output, args.recursive, args.format)
+        return _run_batch(
+            args.mode, args.input, args.output, args.recursive, args.format,
+            dimensions=not args.no_dimensions,
+        )
 
     out_path = args.output
     if os.path.isdir(out_path) or out_path.endswith(("/", "\\")):
@@ -631,7 +1725,7 @@ def main() -> int:
         out_path = os.path.join(out_path, stem + ext)
 
     if args.mode == "pack":
-        pack_cad(args.input, out_path)
+        pack_cad(args.input, out_path, dimensions=not args.no_dimensions)
     else:
         unpack_cad(args.input, out_path)
     return 0
